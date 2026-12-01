@@ -188,7 +188,9 @@ def safe_write(
 
     if not large:
         # ---------- 2a. 影子副本写入 ----------
-        tmp = path.with_name(path.name + TMP_SUFFIX)
+        # 临时副本必须保留原扩展名：mutagen 靠后缀识别格式，
+        # ``a.flac.seqaudio.tmp`` 会被当成未知格式而写入必失败。
+        tmp = path.with_name(f"{path.stem}{TMP_SUFFIX}{path.suffix}")
         try:
             if tmp.exists():
                 tmp.unlink()

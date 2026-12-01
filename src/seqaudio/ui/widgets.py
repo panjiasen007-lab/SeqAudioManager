@@ -179,7 +179,10 @@ class LogoMark(QWidget):
 
 
 class BrandBar(QFrame):
-    """顶部品牌条：标识 + 名称 + 版本 + 右侧状态胶囊 + 界面不透明度 + 底部渐变细线。
+    """顶部工具条：英文品牌 + 版本 + 右侧状态胶囊 + 界面不透明度 + 底部渐变细线。
+
+    系统标题栏已经显示应用图标与「音序管家」中文标题，这里不再重复摆放，
+    否则一屏会出现两个图标、两行标题。
 
     Signals:
         opacityChanged(int): 滑杆拖动中实时发出（10–100），主窗口立即改整窗透明度。
@@ -198,29 +201,14 @@ class BrandBar(QFrame):
         layout.setContentsMargins(16, 8, 16, 8)
         layout.setSpacing(11)
 
-        pix = app_icon_pixmap(30)
-        if pix is not None:
-            mark = QLabel()
-            mark.setFixedSize(30, 30)
-            mark.setPixmap(pix)
-            mark.setStyleSheet("background: transparent;")
-            layout.addWidget(mark)
-        else:
-            layout.addWidget(LogoMark(30))
-
-        text_col = QVBoxLayout()
-        text_col.setSpacing(1)
-        text_col.setContentsMargins(0, 0, 0, 0)
-        title = QLabel("音序管家")
-        title.setObjectName("brandTitle")
+        # 原生标题栏已显示图标 + 中文标题，工具条只保留英文品牌与版本，
+        # 避免同一屏出现两个图标、两行标题。
         sub = QLabel(f"SEQAUDIO MANAGER  ·  v{version}")
         sub.setObjectName("brandSub")
         sub_font = QFont(sub.font())
         sub_font.setLetterSpacing(QFont.AbsoluteSpacing, 0.6)
         sub.setFont(sub_font)
-        text_col.addWidget(title)
-        text_col.addWidget(sub)
-        layout.addLayout(text_col)
+        layout.addWidget(sub)
 
         layout.addStretch(1)
         self.status_pill = Pill("就绪", theme.FG_DIM)
