@@ -3163,6 +3163,19 @@ class TestI18nFormat(unittest.TestCase):
             "歌词来源：LRCLIB",
         )
 
+    def test_template_placeholder(self) -> None:
+        """文案里的 {template} 占位符必须能正常填充。
+
+        重命名预览的说明行会写 ``tr_format("模板：{template}", template=...)``，
+        形参与占位符同名时同样会 TypeError。
+        """
+        from seqaudio.ui import i18n
+
+        self.assertEqual(
+            i18n.tr_format("模板：{template}", template="{artist} - {title}"),
+            "模板：{artist} - {title}",
+        )
+
     def test_plain_placeholders(self) -> None:
         from seqaudio.ui import i18n
 

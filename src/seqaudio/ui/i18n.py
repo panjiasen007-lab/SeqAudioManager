@@ -602,14 +602,15 @@ def tr_text(text: str) -> str:
     return source
 
 
-def tr_format(template: str, **kwargs) -> str:
+def tr_format(template: str, /, **kwargs) -> str:
     """翻译含占位符的文案；格式化失败时返回未格式化的译文。
 
-    第一个参数**不能**叫 ``source``：界面文案里「来源」类占位符正好叫
-    ``{source}``（歌词来源、封面来源、数据来源），调用方会写成
-    ``tr_format("歌词来源：{source}", source=...)`` —— 位置参数与关键字参数同名，
-    Python 直接抛 ``got multiple values for argument 'source'``，整个
-    tooltip / 状态栏渲染中断。改名成 ``template`` 就不会再撞。
+    第一个参数声明为**仅位置参数**（``/``）：界面文案里的占位符正好有
+    ``{source}``（歌词来源、封面来源）和 ``{template}``（重命名模板预览），
+    调用方会写成 ``tr_format("模板：{template}", template=...)``。若形参可
+    按关键字传入，就会和同名占位符撞成 ``got multiple values for argument``，
+    整个对话框/状态栏渲染中断。改成定位参数后，``template=`` 只会进入
+    ``kwargs``，不会再与形参冲突。
     """
     # 两种登记方式都要支持：v1.6 用「简体中文原文」当键（界面里直接写中文），
     # v1.7 起新词条用显式 key（`sig_l1_bypass_mixer` 这类，中文里带占位符的
