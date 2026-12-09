@@ -113,6 +113,67 @@ def _copy_tree(src: Path, dst: Path) -> None:
     shutil.copytree(src, dst)
 
 
+# ---------------------------------------------------------------- 字体瘦身
+
+#: 需要换成子集版本的字体（仓库里存全量原版，产物里只放子集版）。
+#:
+#: 为什么分两处存
+#: --------------
+#: 仓库的 ``assets/fonts`` 是全量原版：它是溯源凭据（OFL 要求保留原作者与
+#: 版权信息，也方便日后改字符集重新裁），而且 tests 里对它有精确文件清单断言。
+#: 但全量 CJK 三款共 43.33 MB，占便携包体积的大头 —— 用户实际只会用到界面
+#: 文案里出现的字，GB2312 全集 + 日韩俄西里尔 + 源码汉字已远超需求。
+#: 所以 ``assets/fonts_subset``（14.82 MB）只用于打包：产物里把同名文件替换成
+#: 子集版，末尾再删掉整个 ``fonts_subset`` 目录，避免同一字族带两份。
+_SUBSET_FONTS = (
+    "NotoSansSC-Regular.otf",
+    "NotoSansSC-Bold.otf",
+    "LXGWWenKai-Regular.ttf",
+    "SmileySans-Oblique.ttf",
+)
+
+
+def _slim_fonts(app_dir: Path) -> tuple[int, int]:
+    """把产物里的全量 CJK 字体换成子集版，并清掉多余的 ``fonts_subset``。
+
+    ``--add-data`` 是整目录带走，所以打包后 ``assets`` 下同时有 ``fonts``
+    （全量）与 ``fonts_subset``（子集）两份 CJK 字体 —— 不处理的话体积不减
+    反增。这里把子集文件覆盖到 ``fonts`` 里的同名位置，再删掉整个
+    ``fonts_subset``：运行时 ``_font_dirs()`` 找不到子集目录，自然只扫
+    ``fonts``，一套字库，一份体积。
+
+    Returns:
+        ``(替换的文件数, 省下的字节数)``。
+    """
+    fonts_dir = app_dir / "_internal" / "assets" / "fonts"
+    if not fonts_dir.is_dir():
+        # PyInstaller 版本差异下资源可能落在 EXE 同级的 assets/
+        fonts_dir = app_dir / "assets" / "fonts"
+    subset_dir = fonts_dir.parent / "fonts_subset"
+
+    replaced = 0
+    saved = 0
+    for name in _SUBSET_FONTS:
+        slim = subset_dir / name
+        full = fonts_dir / name
+        if not slim.is_file() or not full.is_file():
+            continue
+        before = full.stat().st_size
+        shutil.copy2(slim, full)
+        saved += max(0, before - slim.stat().st_size)
+        replaced += 1
+
+    if subset_dir.is_dir():
+        shutil.rmtree(subset_dir, ignore_errors=True)
+
+    if replaced:
+        print(f"字体瘦身：替换 {replaced} 款 CJK 字体为子集版，"
+              f"省 {saved / 1024 / 1024:.1f} MB")
+    else:
+        print("字体瘦身：未找到子集字体，产物沿用全量版本（体积偏大）")
+    return replaced, saved
+
+
 # ---------------------------------------------------------------- PyInstaller
 
 
@@ -266,6 +327,9 @@ def build_onedir(debug: bool = False) -> Path:
 
     # 只保留两个 win64 变体，并断言现场（见 _prune_portaudio）
     _prune_portaudio(app_dir)
+
+    # CJK 字体换成子集版，顺手丢掉重复的 fonts_subset 目录（见 _slim_fonts）
+    _slim_fonts(app_dir)
 
     # 便携版该有的说明文件
     _write_text(app_dir / "使用说明.txt", README_TXT)

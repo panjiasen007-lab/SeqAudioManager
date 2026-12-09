@@ -53,3 +53,6 @@ nuitka-crash-report.xml
 
 # 提交信息的临时文件（勿跟踪）
 .git-commit-msg.txt
+
+# IDE / 本地工作目录
+.trae/
