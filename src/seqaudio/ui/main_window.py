@@ -4122,8 +4122,25 @@ class MainWindow(QMainWindow):
             if reply != QMessageBox.Ok:
                 return
 
+        # D0 的前置条件缺失时**只关掉这一档**、照常跑 D1/D2 —— 用户要的查重
+        # 还是要出结果，只是少了最强那档。整批中止等于因为一个可选增强
+        # 把主功能也废掉。
+        if options.include_acoustid:
+            from ..net import acoustid as acoustid_mod
+
+            if not acoustid_mod.available():
+                QMessageBox.information(
+                    self, i18n.tr("dedup"), i18n.tr("dedup_acoustid_unavailable"))
+                options.include_acoustid = False
+                self._append_log("WARNING", i18n.tr("dedup_acoustid_unavailable"))
+            elif not (self.settings.acoustid_key or "").strip():
+                QMessageBox.information(
+                    self, i18n.tr("dedup"), i18n.tr("dedup_acoustid_no_key"))
+                options.include_acoustid = False
+                self._append_log("WARNING", i18n.tr("dedup_acoustid_no_key"))
+
         self._dedup_stopped = False
-        self.dedup_worker = DedupScanWorker(tracks, options, self)
+        self.dedup_worker = DedupScanWorker(tracks, options, self, self.settings)
         self.dedup_worker.phaseChanged.connect(self._on_dedup_phase)
         self.dedup_worker.progressChanged.connect(self._on_dedup_progress)
         self.dedup_worker.finishedAll.connect(self._on_dedup_finished)

@@ -252,6 +252,20 @@ class SettingsPanel(QWidget):
         row.addWidget(self.timeout_spin, 1)
         card.add_layout(row)
 
+        # AcoustID API Key 属于「凭据」而不是「开关」，所以放在数据源卡片末尾、
+        # 与代理并列的位置。回显用 Password：key 是凭据，明晃晃摆在设置界面里
+        # 会被截图、录屏、远程协助顺手泄露。
+        key_row = QHBoxLayout()
+        key_row.setSpacing(8)
+        key_row.addWidget(self._dim_label(i18n.tr("acoustid_key_label")))
+        self.acoustid_key_edit = QLineEdit()
+        self.acoustid_key_edit.setEchoMode(QLineEdit.Password)
+        self.acoustid_key_edit.setPlaceholderText("xxxxxxxx")
+        self.acoustid_key_edit.editingFinished.connect(self._on_acoustid_key_changed)
+        key_row.addWidget(self.acoustid_key_edit, 1)
+        card.add_layout(key_row)
+        card.add_widget(self._indent(self._dim_label(i18n.tr("acoustid_key_hint"))))
+
         proxy_row = QHBoxLayout()
         proxy_row.setSpacing(8)
         proxy_row.addWidget(self._dim_label("代理"))
@@ -488,6 +502,14 @@ class SettingsPanel(QWidget):
         )
         self.dedup_suspect_check.toggled.connect(self._notify)
         card.add_widget(self.dedup_suspect_check)
+
+        # D0 档：最强证据（同一录音跨码率也能命中），但慢且有外部依赖。
+        # 缺 fpcalc 或缺 API Key 时**置灰**而不是允许勾选后再报错：
+        # 让用户勾上一个注定跑不起来的选项，是最容易招骂的设计。
+        self.dedup_acoustid_check = QCheckBox(i18n.tr("dedup_include_acoustid"))
+        self.dedup_acoustid_check.toggled.connect(self._notify)
+        card.add_widget(self.dedup_acoustid_check)
+        self._sync_acoustid_availability()
 
         # 高级参数：默认折叠在一个不起眼的行里，避免干扰
         self.dedup_segments_spin = QSpinBox()
@@ -1446,6 +1468,47 @@ class SettingsPanel(QWidget):
         label.setObjectName("hint")
         return label
 
+    def _on_acoustid_key_changed(self) -> None:
+        """Key 改动后立刻重算 D0 复选框的可用性，再交给常规脏标记。
+
+        顺序不能反：``_notify`` 会广播 ``settingsChanged``，若先广播再改可用性，
+        订阅方读到的是「旧可用性 + 新 key」的中间态。
+        """
+        self._sync_acoustid_availability()
+        self._notify()
+
+    def _sync_acoustid_availability(self) -> None:
+        """按 D0 的前置条件刷新复选框可用性与提示。
+
+        两个条件是**且**关系：有 fpcalc 才能算指纹，有 API Key 才能查库。
+        缺任一项就置灰，并把 tooltip 换成「具体缺什么、去哪补」—— 只说
+        「不可用」等于把问题丢回给用户。
+        """
+        from ..net import acoustid
+
+        has_tool = acoustid.available()
+        # 必须读**输入框当前值**而不是 ``self.settings.acoustid_key``：
+        # 用户刚在界面上填了 key、还没点保存时，settings 里仍是旧值，
+        # 读 settings 会让复选框一直灰着 —— 用户以为填了没用。
+        edit = getattr(self, "acoustid_key_edit", None)
+        if edit is not None:
+            has_key = bool(edit.text().strip())
+        else:
+            has_key = bool((getattr(self.settings, "acoustid_key", "") or "").strip())
+        enabled = has_tool and has_key
+        self.dedup_acoustid_check.setEnabled(enabled)
+        if not has_tool:
+            tip = i18n.tr("dedup_acoustid_unavailable")
+        elif not has_key:
+            tip = i18n.tr("dedup_acoustid_no_key")
+        else:
+            tip = i18n.tr("acoustid_key_hint")
+        self.dedup_acoustid_check.setToolTip(tip)
+        # 条件不满足时把勾去掉：留着一个不可见的 True 会让下次条件恢复时
+        # 突然启用 D0，用户会觉得「我没开过它」。
+        if not enabled and self.dedup_acoustid_check.isChecked():
+            self.dedup_acoustid_check.setChecked(False)
+
     def _notify(self, *_) -> None:
         """任意控件变化 → 标脏 + 广播 settingsChanged。
 
@@ -1540,6 +1603,11 @@ class SettingsPanel(QWidget):
             self.dedup_suspect_check.setChecked(
                 bool(getattr(settings, "dedup_include_suspect", False))
             )
+            self.dedup_acoustid_check.setChecked(
+                bool(getattr(settings, "dedup_include_acoustid", False))
+            )
+            self.acoustid_key_edit.setText(str(getattr(settings, "acoustid_key", "") or ""))
+            self._sync_acoustid_availability()
             self.dedup_segments_spin.setValue(
                 int(getattr(settings, "dedup_fingerprint_segments", 3) or 3)
             )
@@ -1717,6 +1785,8 @@ class SettingsPanel(QWidget):
         settings.dedup_keep_rule = str(self.dedup_keep_combo.currentData() or "quality")
         settings.dedup_cross_format = self.dedup_cross_format_check.isChecked()
         settings.dedup_include_suspect = self.dedup_suspect_check.isChecked()
+        settings.dedup_include_acoustid = self.dedup_acoustid_check.isChecked()
+        settings.acoustid_key = self.acoustid_key_edit.text().strip()
         settings.dedup_fingerprint_segments = int(self.dedup_segments_spin.value())
         settings.dedup_fingerprint_seconds = int(self.dedup_seg_seconds_spin.value())
 

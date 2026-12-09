@@ -872,14 +872,23 @@ class TestWorkerPhaseText(unittest.TestCase):
         return DedupScanWorker([], None)
 
     def test_prefix_appears_once(self) -> None:
+        """每条阶段文案里「阶段 N/M」前缀只出现一次，且序号与实际序列一致。
+
+        迭代 ``_phases``（本次实际要走的阶段）而不是静态的 ``PHASE_KEYS``：
+        序号的分母就是 ``len(_phases)``，D0 开启时是 5、关闭时是 4。用静态
+        常量迭代会漏掉「未启用的档不该出现在文案里」这条，也会把序号钉死在
+        一个过期数字上（旧版译文里写死 N/4 正是这么坏掉的）。
+        """
         from seqaudio.ui import i18n  # noqa: PLC0415
 
         i18n.set_locale("zh_CN")
         worker = self._worker()
-        for index, (key, _i18n_key) in enumerate(worker.PHASE_KEYS, start=1):
+        total = len(worker._phases)
+        self.assertGreaterEqual(total, 4, "去重至少包含构建/哈希/指纹/元信息四个阶段")
+        for index, (key, _i18n_key) in enumerate(worker._phases, start=1):
             text = worker._phase_text(key)
             self.assertEqual(text.count("阶段"), 1, f"{key} 的阶段前缀重复：{text}")
-            self.assertTrue(text.startswith(f"阶段 {index}/4"), text)
+            self.assertTrue(text.startswith(f"阶段 {index}/{total}"), text)
 
     def test_other_locales_are_translated(self) -> None:
         """英文/俄文也必须走译文，不能退回中文原文。"""

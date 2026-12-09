@@ -408,22 +408,33 @@ _DEDUP_ROWS: tuple[tuple[str, ...], ...] = (
      "Находит дубликаты по звуковому отпечатку; по умолчанию только в корзину",
      "Trouve les doublons par empreinte audio ; envoi à la corbeille uniquement par défaut",
      "Findet Duplikate per Audio-Fingerprint; verschiebt sie standardmäßig nur in den Papierkorb"),
-    ("dedup_phase_build", "阶段 1/4 · 构建比较节点", "階段 1/4 · 建立比較節點",
-     "Step 1/4 · Building comparison nodes", "ステップ 1/4 · 比較ノードの構築",
-     "단계 1/4 · 비교 노드 생성", "Этап 1/4 · Построение узлов сравнения",
-     "Étape 1/4 · Construction des nœuds", "Schritt 1/4 · Vergleichsknoten aufbauen"),
-    ("dedup_phase_hash", "阶段 2/4 · 字节抽样哈希", "階段 2/4 · 位元組抽樣雜湊",
-     "Step 2/4 · Byte sample hashing", "ステップ 2/4 · バイト標本ハッシュ",
-     "단계 2/4 · 바이트 샘플 해시", "Этап 2/4 · Хеширование выборки байтов",
-     "Étape 2/4 · Hachage d’échantillons", "Schritt 2/4 · Byte-Stichproben-Hash"),
-    ("dedup_phase_fingerprint", "阶段 3/4 · 内容指纹", "階段 3/4 · 內容指紋",
-     "Step 3/4 · Content fingerprint", "ステップ 3/4 · 内容指紋",
-     "단계 3/4 · 콘텐츠 지문", "Этап 3/4 · Отпечаток содержимого",
-     "Étape 3/4 · Empreinte du contenu", "Schritt 3/4 · Inhalts-Fingerprint"),
-    ("dedup_phase_meta", "阶段 4/4 · 标签与文件名", "階段 4/4 · 標籤與檔名",
-     "Step 4/4 · Tags and file names", "ステップ 4/4 · タグとファイル名",
-     "단계 4/4 · 태그와 파일명", "Этап 4/4 · Теги и имена файлов",
-     "Étape 4/4 · Tags et noms de fichiers", "Schritt 4/4 · Tags und Dateinamen"),
+    ("dedup_phase_build", "构建比较节点", "建立比較節點",
+     "Building comparison nodes", "比較ノードの構築",
+     "비교 노드 구성", "Построение узлов сравнения",
+     "Construction des nœuds de comparaison", "Vergleichsknoten aufbauen"),
+    ("dedup_phase_hash", "字节抽样哈希", "位元組取樣雜湊",
+     "Byte sample hashing", "バイト標本ハッシュ",
+     "바이트 샘플 해시", "Хеширование выборки байтов",
+     "Hachage d’échantillons d’octets", "Byte-Stichproben-Hash"),
+    ("dedup_phase_fingerprint", "内容指纹", "內容指紋",
+     "Content fingerprint", "内容指紋",
+     "콘텐츠 지문", "Отпечаток содержимого",
+     "Empreinte du contenu", "Inhalts-Fingerprint"),
+    ("dedup_phase_meta", "标签与文件名", "標籤與檔案名稱",
+     "Tags and file names", "タグとファイル名",
+     "태그 및 파일 이름", "Теги и имена файлов",
+     "Balises et noms de fichiers", "Tags und Dateinamen"),
+    # 阶段文案的序号由 ``dedup_phase_prefix`` 拼，**不再写进上面四条译文**：
+    # 译文里带死序号（旧版写死「N/4」）时，阶段数一变就要改 8 种语言，
+    # 漏改一处就是永久错号 —— 加 D0 让阶段从 4 变 5 时正是这种情况。
+    ("dedup_phase_acoustid", "指纹库匹配", "指紋資料庫比對",
+     "Fingerprint database lookup", "指紋データベース照合",
+     "지문 데이터베이스 대조", "Поиск по базе отпечатков",
+     "Recherche dans la base d’empreintes", "Fingerprint-Datenbankabgleich"),
+    ("dedup_phase_prefix", "阶段 {n}/{total} · {name}", "階段 {n}/{total} · {name}",
+     "Step {n}/{total} · {name}", "ステップ {n}/{total} · {name}",
+     "단계 {n}/{total} · {name}", "Этап {n}/{total} · {name}",
+     "Étape {n}/{total} · {name}", "Schritt {n}/{total} · {name}"),
     ("dedup_progress", "阶段 {phase} · {done}/{total} · 已发现 {groups} 组",
      "階段 {phase} · {done}/{total} · 已發現 {groups} 組",
      "Step {phase} · {done}/{total} · {groups} groups found",
@@ -822,6 +833,61 @@ _TASK_ROWS = (
 )
 
 for _row in _TASK_ROWS:
+    _TRANSLATIONS[_row[0]] = dict(zip(LOCALE_NAMES, _row[1:]))
+
+
+# ---------------------------------------------------------------- 指纹查重配置（v1.9 P0-4）
+# 这一组全部围绕「启用 D0 档」的前置条件：工具、凭据、以及缺任何一个时给用户
+# 的下一步动作。文案必须指明「去哪做什么」，只说「不可用」等于把问题丢回给用户。
+_ACOUSTID_ROWS = (
+    ("dedup_include_acoustid",
+     "按指纹判定同一录音（D0）", "依指紋判定同一錄音（D0）",
+     "Match the same recording by fingerprint (D0)", "指紋で同一録音を判定（D0）",
+     "지문으로 동일 녹음 판정(D0)", "Определять тот же трек по отпечатку (D0)",
+     "Identifier le même enregistrement par empreinte (D0)",
+     "Gleiche Aufnahme per Fingerprint erkennen (D0)"),
+    # 缺工具时给出**具体路径**而不是「请安装依赖」：用户不可能猜到我们要
+    # data/tools/ 这个约定，也不会知道要重启才生效。
+    ("dedup_acoustid_unavailable",
+     "需要 fpcalc 工具。请把 fpcalc.exe 放到程序目录的 data/tools/ 下后重启。",
+     "需要 fpcalc 工具。請把 fpcalc.exe 放到程式目錄的 data/tools/ 下後重新啟動。",
+     "The fpcalc tool is required. Put fpcalc.exe into data/tools/ under the"
+     " program folder, then restart.",
+     "fpcalc ツールが必要です。fpcalc.exe をプログラムフォルダーの data/tools/ に"
+     "置いて再起動してください。",
+     "fpcalc 도구가 필요합니다. fpcalc.exe를 프로그램 폴더의 data/tools/에 넣고"
+     " 다시 시작하세요.",
+     "Требуется утилита fpcalc. Поместите fpcalc.exe в data/tools/ каталога"
+     " программы и перезапустите.",
+     "L’outil fpcalc est requis. Placez fpcalc.exe dans data/tools/ du dossier du"
+     " programme, puis redémarrez.",
+     "Das Tool fpcalc wird benötigt. Legen Sie fpcalc.exe in data/tools/ im"
+     " Programmordner ab und starten Sie neu."),
+    ("dedup_acoustid_no_key",
+     "需在设置中填入 AcoustID API Key", "需在設定中填入 AcoustID API Key",
+     "Fill in an AcoustID API key in Settings", "設定で AcoustID API キーを入力してください",
+     "설정에서 AcoustID API 키를 입력하세요", "Укажите ключ AcoustID API в настройках",
+     "Saisissez une clé API AcoustID dans les paramètres",
+     "AcoustID-API-Schlüssel in den Einstellungen eintragen"),
+    # 产品名不翻译：八种语言都写 AcoustID API Key，用户搜官方文档时能对上。
+    ("acoustid_key_label", "AcoustID API Key", "AcoustID API Key",
+     "AcoustID API Key", "AcoustID API Key", "AcoustID API Key",
+     "AcoustID API Key", "AcoustID API Key", "AcoustID API Key"),
+    ("acoustid_key_hint",
+     "免费申请：https://acoustid.org/login （填入后可启用查重 D0 档）",
+     "免費申請：https://acoustid.org/login （填入後可啟用查重 D0 檔）",
+     "Free key: https://acoustid.org/login (enables the D0 dedup tier)",
+     "無料取得：https://acoustid.org/login （入力すると重複チェックの D0 を有効化）",
+     "무료 발급: https://acoustid.org/login (입력하면 중복 검사 D0 사용 가능)",
+     "Бесплатный ключ: https://acoustid.org/login (включает уровень D0 при"
+     " поиске дубликатов)",
+     "Clé gratuite : https://acoustid.org/login (active le niveau D0 de la"
+     " déduplication)",
+     "Kostenloser Schlüssel: https://acoustid.org/login (aktiviert die D0-Stufe"
+     " der Dublettenprüfung)"),
+)
+
+for _row in _ACOUSTID_ROWS:
     _TRANSLATIONS[_row[0]] = dict(zip(LOCALE_NAMES, _row[1:]))
 
 

@@ -498,19 +498,26 @@ class DedupScanWorker(QThread):
 
     #: 机器键 → i18n key（顺序即阶段顺序）。
     #:
-    #: 注意：「阶段 N/4」这一前缀已经**写在每条译文里**（`Step 1/4 · …`），
-    #: 所以 ``_phase_text()`` 不能再套一层模板，否则界面会出现
-    #: 「阶段 1/4 · 阶段 1/4 · 构建比较节点」。八种语言的序数词不同（日语的
-    #: 「ステップ」、俄语的「Этап」），把序号交给译文才能各自通顺。
+    #: 序号**不写进译文**，由 ``dedup_phase_prefix`` 模板在这里拼（见
+    #: ``_phase_text``）。旧版把「N/4」写死在每条译文里，加一个阶段就要改
+    #: 8 种语言、漏改一处就是永久错号 —— D0 让阶段从 4 变 5 时正是这种情况。
+    #:
+    #: ``acoustid`` 排第一是因为它就是「最强判据先跑」，且它只在用户显式开启
+    #: D0 时才出现在 ``_phases`` 里（见 ``__init__``）。
     PHASE_KEYS: tuple[tuple[str, str], ...] = (
+        ("acoustid", "dedup_phase_acoustid"),
         ("build", "dedup_phase_build"),
         ("hash", "dedup_phase_hash"),
         ("fingerprint", "dedup_phase_fingerprint"),
         ("meta", "dedup_phase_meta"),
     )
 
-    def __init__(self, tracks: list[Track], options, parent=None):
-        """记录待扫描曲目与去重选项。
+    def __init__(self, tracks: list[Track], options, parent=None, settings=None):
+        """记录待扫描曲目、去重选项与设置。
+
+        ``settings`` 是 D0 档才需要的（读 ``acoustid_key`` 与 HTTP 相关配置）。
+        默认 ``None`` 时退化为一份默认 ``Settings``，这样既有的
+        ``DedupScanWorker(tracks, options)`` 调用点（含测试）不用改。
 
         ``_last_phase`` 记上一次广播的阶段键，用于抑制重复的 ``phaseChanged``
         （进度回调每秒几十次，只在真正换阶段时发信号）。
@@ -518,8 +525,17 @@ class DedupScanWorker(QThread):
         super().__init__(parent)
         self.tracks = list(tracks)
         self.options = options
+        self.settings = settings if settings is not None else Settings()
+        self._http_client = None
         self._cancel_event = None
         self._last_phase = ""
+        #: 本次实际要走的阶段序列。D0 未开启时「指纹库匹配」不出现，
+        #: 否则会出现「阶段 1/5」之后直接跳到「阶段 3/5」的断号 ——
+        #: 序号的分母和分子都必须来自这份过滤后的序列，不能来自静态常量。
+        self._phases = [
+            (key, i18n_key) for key, i18n_key in self.PHASE_KEYS
+            if key != "acoustid" or bool(getattr(options, "include_acoustid", False))
+        ]
 
     # ---- 阶段文案
     def _phase_text(self, phase: str) -> str:
@@ -531,10 +547,15 @@ class DedupScanWorker(QThread):
         """
         from . import i18n
 
-        for key, i18n_key in self.PHASE_KEYS:
+        total = len(self._phases)
+        for index, (key, i18n_key) in enumerate(self._phases, start=1):
             if key == phase:
-                # 译文自带「N/4」前缀，直接返回原始译文，不再包模板（见 PHASE_KEYS 注释）
-                return i18n.tr(i18n_key)
+                return i18n.tr_format(
+                    "dedup_phase_prefix",
+                    n=str(index),
+                    total=str(total),
+                    name=i18n.tr(i18n_key),
+                )
         return phase
 
     def run(self) -> None:
@@ -576,12 +597,17 @@ class DedupScanWorker(QThread):
 
         result = DedupResult()
         try:
+            d0_recording_ids = None
+            if getattr(self.options, "include_acoustid", False):
+                self.phaseChanged.emit(self._phase_text("acoustid"))
+                d0_recording_ids = self._collect_recording_ids(is_cancelled, on_progress)
             result = find_dedup_groups(
                 self.tracks,
                 None,
                 is_cancelled,
                 on_progress,
                 options=self.options,
+                d0_recording_ids=d0_recording_ids,
             )
             for group in result.groups:
                 self.groupFound.emit(group)
@@ -592,6 +618,79 @@ class DedupScanWorker(QThread):
         finally:
             # 无论走哪条路径都发：UI 只靠它复位进度条与按钮
             self.finishedAll.emit(result)
+
+    def _client(self):
+        """按设置建（并缓存）一个 HttpClient。
+
+        照 ``Processor`` 的建法：代理/超时/并发/磁盘缓存/离线开关全部取自
+        ``Settings``。自己拿 urllib 发请求会绕开磁盘缓存与 429 退避，万级曲库
+        下等于自杀。
+        """
+        if self._http_client is None:
+            from ..net.http import DiskCache, HttpClient
+
+            settings = self.settings
+            self._http_client = HttpClient(
+                proxy=getattr(settings, "http_proxy", ""),
+                timeout=getattr(settings, "request_timeout", 8.0),
+                concurrency=getattr(settings, "concurrency", 4),
+                cache=DiskCache(ttl_days=getattr(settings, "cache_ttl_days", 30)),
+                offline=bool(getattr(settings, "offline_mode", False)),
+            )
+        return self._http_client
+
+    def _collect_recording_ids(self, is_cancelled, on_progress) -> dict[str, str]:
+        """算指纹并查 AcoustID，返回 ``{key: recording_id}``（key 是小写路径）。
+
+        为什么放在 UI worker 而不是 ``core.dedup``：core 的模块原则是「外部依赖
+        只有 ffmpeg + numpy」。把 net 塞进去会破坏它可离线单测的能力，也会让
+        AcoustID 服务抖动影响 D1/D2 的判定。core 只接收这里注入的结果。
+
+        为什么单首算不出就跳过、不抛：算不出指纹是常态（文件损坏、fpcalc 不
+        支持该容器、时长过短），让整批查重因此失败是过度反应 —— 用户要的是
+        「找出重复」，少一条证据远好过一条结果都没有。
+
+        ``AcoustIdError`` 的四种文案对应四种完全不同的处置：
+
+        * **配置类**（没 key / key 无效）：立即整批中止，且只报一次。
+          继续跑只会每首报同一个错，几十条同样的弹窗等于噪声。
+        * **限流**：停止后续查询、保留已拿到的。继续轰 429 只会被更长时间封。
+        * **网络 / 服务异常**：跳过这一首继续。多半是抖动，下一首可能就好了。
+        """
+        from ..net import acoustid
+
+        result: dict[str, str] = {}
+        total = len(self.tracks)
+        if not total:
+            return result
+        api_key = str(getattr(self.settings, "acoustid_key", "") or "")
+        client = self._client()
+        for index, track in enumerate(self.tracks, start=1):
+            if is_cancelled():
+                log.info("D0 指纹阶段被取消，已拿到 %d 条", len(result))
+                break
+            fingerprint = acoustid.fingerprint_file(track.path)
+            if fingerprint is not None:
+                try:
+                    matches = acoustid.lookup(client, fingerprint, api_key)
+                except acoustid.AcoustIdError as exc:
+                    message = str(exc)
+                    if message in (acoustid.ACOUSTID_NO_KEY,
+                                   acoustid.ACOUSTID_KEY_INVALID):
+                        log.warning("AcoustID 配置有误，D0 中止：%s", message)
+                        self.failed.emit(message)
+                        return {}
+                    if message == acoustid.ACOUSTID_RATE_LIMITED:
+                        log.warning("AcoustID 限流，停止后续 D0 查询（已拿到 %d 条）",
+                                    len(result))
+                        break
+                    log.info("AcoustID 查询跳过 %s：%s", track.path, message)
+                    matches = []
+                if matches:
+                    # lookup 已按 score 降序返回，第一条就是最可信的那个
+                    result[str(track.path).lower()] = matches[0].recording_id
+            on_progress("acoustid", index, total)
+        return result
 
     def cancel(self) -> None:
         """同时置两套标志：
