@@ -14,7 +14,7 @@
 from __future__ import annotations
 
 import logging
-from typing import Callable, Optional
+from typing import Callable, Iterable, Optional
 
 from ..core.model import MatchCandidate
 from ..core.text import artist_match, similarity_strict
@@ -23,6 +23,83 @@ from . import coverart, itunes, lrclib, musicbrainz, netmusic, qqmusic
 from .http import HttpClient, sniff_image_mime
 
 log = logging.getLogger(__name__)
+
+# ---- 源键与默认顺序 ----
+# 源键是**稳定的机器标识**（存进配置文件、在顺序表里移动），与展示名分开：
+# 展示名要翻译、会随文案调整，用它当键会在改一次文案后让所有用户的顺序失效。
+SOURCE_NETMUSIC = "netmusic"
+SOURCE_QQMUSIC = "qqmusic"
+SOURCE_MUSICBRAINZ = "musicbrainz"
+SOURCE_ITUNES = "itunes"
+SOURCE_LRCLIB = "lrclib"
+SOURCE_COVERART = "coverart"
+#: 封面专用：用匹配候选自带的 cover_url（国内搜索结果里通常是原版专辑图）
+SOURCE_CANDIDATE = "candidate"
+
+#: 默认顺序必须与顺序化改造**之前**的硬编码顺序逐项一致。
+#:
+#: 这是硬约束：大量用户依赖「中文歌优先国内源」这个行为（见 search_metadata
+#: 的注释），顺序化只能让默认路径走同样的逻辑，不能顺手"优化"。
+DEFAULT_METADATA_ORDER: tuple[str, ...] = (
+    SOURCE_NETMUSIC, SOURCE_QQMUSIC, SOURCE_MUSICBRAINZ, SOURCE_ITUNES,
+)
+DEFAULT_LYRICS_ORDER: tuple[str, ...] = (
+    SOURCE_NETMUSIC, SOURCE_QQMUSIC, SOURCE_LRCLIB,
+)
+DEFAULT_COVER_ORDER: tuple[str, ...] = (
+    SOURCE_CANDIDATE, SOURCE_COVERART, SOURCE_ITUNES,
+)
+
+#: 元数据源的展示名（日志与调试用；界面文案由 UI 层的 i18n 提供）。
+_METADATA_LABELS = {
+    SOURCE_NETMUSIC: "网易云",
+    SOURCE_QQMUSIC: "QQ音乐",
+    SOURCE_MUSICBRAINZ: "MusicBrainz",
+    SOURCE_ITUNES: "iTunes",
+}
+
+
+def merge_order(keys: Iterable[str], default: tuple[str, ...]) -> tuple[str, ...]:
+    """把任意来源的键序列规整成「给定顺序 + 补全剩余默认源」。
+
+    这是 ``parse_order`` 的元组版本，供三个数据源函数在**运行时**归一化
+    调用方传进来的 ``order``：调用方可能只写了前两个源，剩下的必须补齐到末尾，
+    否则「只调顺序」就等于「静默关掉了其余源」。
+
+    与 ``parse_order`` 共享同一套规则（未知丢弃、去重、补全），只是输入形态
+    不同 —— 两条路径各写一遍规则迟早会不一致。
+    """
+    seen: set[str] = set()
+    result: list[str] = []
+    for piece in keys or ():
+        key = str(piece).strip().lower()
+        if not key or key in seen or key not in default:
+            continue
+        seen.add(key)
+        result.append(key)
+    for key in default:
+        if key not in seen:
+            result.append(key)
+    return tuple(result)
+
+
+def parse_order(raw: str, default: tuple[str, ...]) -> tuple[str, ...]:
+    """把逗号分隔的顺序串解析成源键元组。
+
+    * 空串/纯空白 → 返回 ``default``（旧配置没有这个字段时的正常路径）
+    * 未知键丢弃：源被重命名或删除后，旧配置里的键不该让整个匹配流程炸掉
+    * 重复键只留第一次出现：顺序表里同一个源写两遍会让「上移」行为变得诡异
+    * **不在 ``raw`` 里但属于 ``default`` 的源追加到末尾** —— 这是关键决策。
+      用户只调了前两个源、配置里就只存这两个时，剩下的源不该凭空消失：
+      否则「我只想调顺序」会变成「我顺手关掉了三个源」，是最坏的意外后果。
+      真正的禁用由 ``*_sources_disabled`` 表达，不该由顺序串兼职。
+
+    也正因最后这条，新版本新增一个源时，老用户的配置会自动把它放在末尾 ——
+    不会因为「配置里没写」而永久看不到新源。
+    """
+    if not raw or not raw.strip():
+        return tuple(default)
+    return merge_order(raw.split(","), default)
 
 
 def _first_nonempty(
@@ -80,8 +157,12 @@ def search_metadata(
     use_itunes: bool = True,
     use_netmusic: bool = True,
     use_qqmusic: bool = True,
+    order: Optional[tuple[str, ...]] = None,
 ) -> list[MatchCandidate]:
-    """按优先级多源检索：**网易云 → QQ 音乐 → MusicBrainz → iTunes**。
+    """按优先级多源检索，默认 **网易云 → QQ 音乐 → MusicBrainz → iTunes**。
+
+    ``order`` 让用户可在设置里调换顺序；不传时走 ``DEFAULT_METADATA_ORDER``，
+    与顺序化改造之前逐项一致（大量用户依赖「中文歌优先国内源」这个行为）。
 
     为什么国内源排前面：中文曲库里它们的覆盖率最高，专辑名、曲序、封面都是
     中文原版信息；MusicBrainz 对华语流行的收录经常只有英文拼写或干脆没有，
@@ -127,15 +208,24 @@ def search_metadata(
         # 歌名对、歌手不同：只在时长吻合时放行（合唱/翻唱常写成不同艺名）
         return duration_ok
 
-    providers: list[tuple[str, Callable[[], list[MatchCandidate]]]] = []
+    # ``use_*`` 是「这一档能不能用」的总闸，``order`` 只管「能用的话先试谁」。
+    # 两者正交：禁用某个源靠 use_*（或配置里的 *_sources_disabled，由调用方先
+    # 从顺序里剔掉），而不是把顺序当禁用名单用。
+    fetchers: dict[str, Callable[[], list[MatchCandidate]]] = {}
     if use_netmusic:
-        providers.append(("网易云", lambda: netmusic.search(client, title, artist)))
+        fetchers[SOURCE_NETMUSIC] = lambda: netmusic.search(client, title, artist)
     if use_qqmusic:
-        providers.append(("QQ音乐", lambda: qqmusic.search(client, title, artist)))
+        fetchers[SOURCE_QQMUSIC] = lambda: qqmusic.search(client, title, artist)
     if use_mb:
-        providers.append(("MusicBrainz", lambda: musicbrainz.search_recordings(client, title, artist, album)))
+        fetchers[SOURCE_MUSICBRAINZ] = (
+            lambda: musicbrainz.search_recordings(client, title, artist, album))
     if use_itunes:
-        providers.append(("iTunes", lambda: itunes.search(client, title, artist)))
+        fetchers[SOURCE_ITUNES] = lambda: itunes.search(client, title, artist)
+    providers: list[tuple[str, Callable[[], list[MatchCandidate]]]] = [
+        (_METADATA_LABELS[key], fetchers[key])
+        for key in merge_order(order or (), DEFAULT_METADATA_ORDER)
+        if key in fetchers
+    ]
 
     def keep_as_fallback(cand: MatchCandidate) -> bool:
         # 备胎只留「歌名至少对得上」的：整批原样带回会把《偷心》《吻别》
@@ -161,16 +251,27 @@ def search_metadata(
     candidates = _first_nonempty(providers, accept, keep_as_fallback, rank)
     if candidates:
         return candidates
-    # 全空时放宽：歌手可能写错，只按标题再试一次（仍然遵循优先级顺序）
+    # 全空时放宽：歌手可能写错，只按标题再试一次。
+    # 这里也要跟着 ``order`` 走 —— 否则用户把 iTunes 排第一、带歌手搜不到时，
+    # 放宽这一轮会突然从国内源开始，与他在设置里看到、刚确认过的顺序矛盾。
+    relaxed: dict[str, Callable[[], list[MatchCandidate]]] = {}
     if use_netmusic:
-        candidates = netmusic.search(client, title, "")
-    if not candidates and use_qqmusic:
-        candidates = qqmusic.search(client, title, "")
-    if not candidates and use_mb:
-        candidates = musicbrainz.search_recordings(client, title, "", album)
-    if not candidates and use_itunes:
-        candidates = itunes.search(client, title, "")
-    return candidates
+        relaxed[SOURCE_NETMUSIC] = lambda: netmusic.search(client, title, "")
+    if use_qqmusic:
+        relaxed[SOURCE_QQMUSIC] = lambda: qqmusic.search(client, title, "")
+    if use_mb:
+        relaxed[SOURCE_MUSICBRAINZ] = (
+            lambda: musicbrainz.search_recordings(client, title, "", album))
+    if use_itunes:
+        relaxed[SOURCE_ITUNES] = lambda: itunes.search(client, title, "")
+    for key in merge_order(order or (), DEFAULT_METADATA_ORDER):
+        fetch = relaxed.get(key)
+        if fetch is None:
+            continue
+        candidates = fetch()
+        if candidates:
+            return candidates
+    return []
 
 
 def fetch_lyrics(
@@ -184,8 +285,9 @@ def fetch_lyrics(
     use_netmusic: bool = True,
     use_qqmusic: bool = True,
     _retry_without_artist: bool = True,
+    order: Optional[tuple[str, ...]] = None,
 ) -> Optional[lrclib.LyricsResult]:
-    """歌词：**网易云 → QQ 音乐 → LRCLIB**。
+    """歌词：默认 **网易云 → QQ 音乐 → LRCLIB**（``order`` 可调换）。
 
     国内源排前面是因为中文歌的歌词在它们那里最全，且带逐行时间轴；LRCLIB 是
     社区库，华语老歌经常没有条目。``duration`` 会传给国内源，让它们按时长挑
@@ -195,25 +297,38 @@ def fetch_lyrics(
     歌手字段常是拼音（``Deng1xiajiuhuijia``）、群星合集（``新时代明星团``）或
     干脆写错，带着这种歌手去搜反而把正确的条目挡住。
     """
+    fetchers: dict[str, Callable[[], Optional[lrclib.LyricsResult]]] = {}
     if use_netmusic:
-        result = netmusic.lyrics(client, title, artist, duration=duration or 0.0)
-        if result:
-            return result
+        fetchers[SOURCE_NETMUSIC] = lambda: netmusic.lyrics(
+            client, title, artist, duration=duration or 0.0)
     if use_qqmusic:
-        result = qqmusic.lyrics(client, title, artist, duration=duration or 0.0)
-        if result:
-            return result
+        fetchers[SOURCE_QQMUSIC] = lambda: qqmusic.lyrics(
+            client, title, artist, duration=duration or 0.0)
     if use_lrclib:
-        result = lrclib.fetch_lyrics(client, title, artist, album, duration)
+        fetchers[SOURCE_LRCLIB] = lambda: lrclib.fetch_lyrics(
+            client, title, artist, album, duration)
+    for key in merge_order(order or (), DEFAULT_LYRICS_ORDER):
+        fetch = fetchers.get(key)
+        if fetch is None:
+            continue
+        try:
+            result = fetch()
+        except Exception as exc:  # noqa: BLE001 - 单源异常不得中断接力
+            log.debug("歌词源 %s 异常：%s", key, exc)
+            continue
         if result:
             return result
     if artist and _retry_without_artist:
+        # ``order`` 必须一并透传：漏掉它会让「第一次带歌手搜不到、第二次裸歌名
+        # 重试」这一轮悄悄退回默认顺序 —— 用户刚调好的优先级到第二轮就失效，
+        # 而那一轮往往才是真正出结果的那次。
         return fetch_lyrics(
             client, title, "", album, duration,
             use_lrclib=use_lrclib,
             use_netmusic=use_netmusic,
             use_qqmusic=use_qqmusic,
             _retry_without_artist=False,
+            order=order,
         )
     return None
 
@@ -224,28 +339,61 @@ def fetch_cover(
     *,
     use_coverart: bool = True,
     use_remote: bool = True,
+    order: Optional[tuple[str, ...]] = None,
 ) -> tuple[Optional[bytes], str]:
     """按候选已有信息抓封面。
+
+    默认顺序 ``candidate → coverart → itunes``（``order`` 可调换）。
 
     顺序随来源走：**国内源（网易云 / QQ）优先用候选自带的 cover_url** ——
     那是原版专辑图，尺寸和清晰度都比 CAA 的扫描件稳定；其它来源（MusicBrainz
     等）先试 CAA（release_id 精确对应那张发行版），再退回 cover_url。
     """
-    domestic = candidate.source in ("网易云", "QQ音乐")
-    if domestic and use_remote:
+    def from_candidate() -> tuple[Optional[bytes], str]:
+        """国内源候选自带的 cover_url（原版专辑图，比 CAA 扫描件稳定）。
+
+        非国内源直接跳过这一步：它们的候选即使带 cover_url 也是搜索结果的
+        缩略图，质量不如 CAA 的对应发行版扫描件 —— 这正是原实现里那个
+        ``domestic`` 判断存在的理由。
+        """
+        if not use_remote:
+            return None, ""
+        domestic = candidate.source in ("网易云", "QQ音乐")
+        if not domestic:
+            return None, ""
         url = candidate.cover_url
         if not url and candidate.source == "网易云":
             url = netmusic.song_cover_url(client, candidate)
-        if url:
-            data, mime = itunes.cover(client, url)
-            if data:
-                return data, mime
-    if use_coverart and candidate.release_id:
-        data, mime = coverart.cover_for_release(client, candidate.release_id)
-        if data:
-            return data, mime
-    if use_remote and candidate.cover_url:
-        data, mime = itunes.cover(client, candidate.cover_url)
+        if not url:
+            return None, ""
+        return itunes.cover(client, url)
+
+    def from_coverart() -> tuple[Optional[bytes], str]:
+        """CAA：``release_id`` 精确对应那张发行版，只有它有才试。"""
+        if not use_coverart or not candidate.release_id:
+            return None, ""
+        return coverart.cover_for_release(client, candidate.release_id)
+
+    def from_itunes() -> tuple[Optional[bytes], str]:
+        """兜底：候选自带的任意 cover_url（来源不限）。"""
+        if not use_remote or not candidate.cover_url:
+            return None, ""
+        return itunes.cover(client, candidate.cover_url)
+
+    steps = {
+        SOURCE_CANDIDATE: from_candidate,
+        SOURCE_COVERART: from_coverart,
+        SOURCE_ITUNES: from_itunes,
+    }
+    for key in merge_order(order or (), DEFAULT_COVER_ORDER):
+        fetch = steps.get(key)
+        if fetch is None:
+            continue
+        try:
+            data, mime = fetch()
+        except Exception as exc:  # noqa: BLE001 - 单源异常不得中断接力
+            log.debug("封面源 %s 异常：%s", key, exc)
+            continue
         if data:
             return data, mime
     return None, ""

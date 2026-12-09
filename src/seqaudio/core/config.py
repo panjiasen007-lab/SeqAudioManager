@@ -139,6 +139,21 @@ class Settings:
     # 查重 D0 档（AcoustID 指纹判定同一录音）。默认关：慢（每首 1~3 s）且依赖
     # 用户自备的 fpcalc + API key，不能替用户做这个决定。
     dedup_include_acoustid: bool = False
+    #: 数据源顺序（逗号分隔的源键）。**空串 = 用内置默认顺序**，与改动前完全一致。
+    #:
+    #: 为什么不把默认顺序直接写进字段默认值：旧配置文件里没有这个键，空串自然
+    #: 回退到代码里的 DEFAULT_*_ORDER；而如果默认值写成 "netmusic,..."，将来调整
+    #: 默认顺序时，所有老用户的配置会被冻结在旧顺序上，永远跟不上。
+    metadata_source_order: str = ""
+    lyrics_source_order: str = ""
+    cover_source_order: str = ""
+    #: 被禁用的源键（逗号分隔）。
+    #:
+    #: 与「顺序」分开是必须的：产品要求「禁用后不进自动接力链，但手动『重新匹配』
+    #: 仍可选」。只靠从顺序里删掉无法表达「这个源被我关掉了但没被忘记」。
+    metadata_sources_disabled: str = ""
+    lyrics_sources_disabled: str = ""
+    cover_sources_disabled: str = ""
     dedup_keep_rule: str = "quality"          # quality / space / path
 
     # ---- 界面 ----

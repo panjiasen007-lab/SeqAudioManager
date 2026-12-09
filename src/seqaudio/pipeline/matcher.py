@@ -99,6 +99,9 @@ class Matcher:
         use_netmusic: bool = True,
         use_qqmusic: bool = True,
         weights: Optional[ScoreWeights] = None,
+        metadata_order: Optional[tuple[str, ...]] = None,
+        lyrics_order: Optional[tuple[str, ...]] = None,
+        cover_order: Optional[tuple[str, ...]] = None,
     ):
         """构造匹配器：注入 HTTP 客户端 + 各源开关 + 权重与阈值。
 
@@ -117,6 +120,14 @@ class Matcher:
         self.use_netmusic = use_netmusic
         self.use_qqmusic = use_qqmusic
         self.weights = weights or ScoreWeights()
+        #: 用户自定义的接力顺序（``None`` = 用 aggregator 的内置默认顺序）。
+        #:
+        #: 与 ``use_*`` 正交：开关决定「这个源能不能用」，顺序决定「能用的话先试谁」。
+        #: 传 ``None`` 而不是在这里兜默认值：默认顺序的唯一真值在 aggregator，
+        #: 在两层各写一份迟早会不一致。
+        self.metadata_order = metadata_order
+        self.lyrics_order = lyrics_order
+        self.cover_order = cover_order
 
     # ------------------------------------------------------------ 检索
 
@@ -142,6 +153,7 @@ class Matcher:
             use_itunes=self.use_itunes,
             use_netmusic=self.use_netmusic,
             use_qqmusic=self.use_qqmusic,
+            order=self.metadata_order,
         )
 
     def score(self, track: Track, candidate: MatchCandidate, album_hint: str = "") -> float:
@@ -241,7 +253,8 @@ class Matcher:
             cand = result.candidate
             if not cand.cover:
                 data, mime = aggregator.fetch_cover(
-                    self.client, cand, use_coverart=self.use_cover, use_remote=True
+                    self.client, cand, use_coverart=self.use_cover, use_remote=True,
+                    order=self.cover_order,
                 )
                 if data:
                     cand.cover, cand.cover_mime = data, mime
@@ -274,6 +287,7 @@ class Matcher:
                 use_lrclib=self.use_lrclib,
                 use_netmusic=self.use_netmusic,
                 use_qqmusic=self.use_qqmusic,
+                order=self.lyrics_order,
             )
             if result.lyrics is None and artist:
                 result.lyrics = lrclib.search_lyrics(self.client, title, "", track.info.duration)

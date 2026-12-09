@@ -6,6 +6,8 @@ from PySide6.QtCore import QObject, Qt, Signal
 from PySide6.QtWidgets import QApplication
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QListWidget,
+    QListWidgetItem,
     QAbstractSpinBox,
     QButtonGroup,
     QCheckBox,
@@ -105,6 +107,20 @@ class SettingsPanel(QWidget):
                     self._build_rename_card(),
                     self._build_scan_card(),
                     self._build_dedup_card(),
+                ],
+            ),
+            (
+                i18n.tr("source_page_title"),
+                [
+                    self._build_source_order_card(
+                        "metadata", i18n.tr("source_group_metadata"),
+                        0),
+                    self._build_source_order_card(
+                        "lyrics", i18n.tr("source_group_lyrics"),
+                        1),
+                    self._build_source_order_card(
+                        "cover", i18n.tr("source_group_cover"),
+                        2),
                 ],
             ),
             ("外观", [self._build_appearance_card(), self._build_ui_card()]),
@@ -275,6 +291,149 @@ class SettingsPanel(QWidget):
         proxy_row.addWidget(self.proxy_edit, 1)
         card.add_layout(proxy_row)
         return card
+
+    #: 三类接力链的元数据：分组键 → (顺序字段, 禁用字段, 默认顺序, 源键→i18n key)。
+    #:
+    #: 集中成一张表而不是写三份几乎相同的构建代码：三处各写一遍的话，日后想
+    #: 改「上移按钮移到边界时置灰」这类交互，很容易漏改其中一组。
+    _SOURCE_GROUPS: dict[str, tuple[str, str, tuple[str, ...], dict[str, str]]] = {
+        "metadata": (
+            "metadata_source_order", "metadata_sources_disabled",
+            ("netmusic", "qqmusic", "musicbrainz", "itunes"),
+            {
+                "netmusic": "source_netmusic",
+                "qqmusic": "source_qqmusic",
+                "musicbrainz": "source_musicbrainz",
+                "itunes": "source_itunes",
+            },
+        ),
+        "lyrics": (
+            "lyrics_source_order", "lyrics_sources_disabled",
+            ("netmusic", "qqmusic", "lrclib"),
+            {
+                "netmusic": "source_netmusic",
+                "qqmusic": "source_qqmusic",
+                "lrclib": "source_lrclib",
+            },
+        ),
+        "cover": (
+            "cover_source_order", "cover_sources_disabled",
+            ("candidate", "coverart", "itunes"),
+            {
+                "candidate": "source_candidate",
+                "coverart": "source_coverart",
+                "itunes": "source_itunes",
+            },
+        ),
+    }
+
+    def _build_source_order_card(self, group: str, title: str, index: int) -> Card:
+        """构建一组「数据源顺序 + 启用状态」卡片。
+
+        ``index`` 只用来避免控件属性重名（``source_list_0/1/2``）：三个分组的
+        构建逻辑完全相同，属性名必须可区分，否则后建的那个会覆盖前面的引用。
+        """
+        order_field, disabled_field, default, labels = self._SOURCE_GROUPS[group]
+        card = Card(title)
+        listing = QListWidget()
+        listing.setObjectName(f"source_list_{index}")
+        listing.setDragDropMode(QListWidget.NoDragDrop)
+        listing.setSelectionMode(QListWidget.SingleSelection)
+        # 固定高度按条目数算：默认高度会撑满卡片，三项的列表留一大片空白很难看
+        listing.setFixedHeight(min(len(default), 8) * 28 + 6)
+        for key in default:
+            item = QListWidgetItem(i18n.tr(labels[key]))
+            item.setData(Qt.UserRole, key)
+            item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
+            item.setCheckState(Qt.Checked)
+            listing.addItem(item)
+        card.add_widget(listing)
+
+        button_row = QHBoxLayout()
+        button_row.setSpacing(6)
+        up = QPushButton(i18n.tr("source_move_up"))
+        down = QPushButton(i18n.tr("source_move_down"))
+        up.setObjectName(f"source_up_{index}")
+        down.setObjectName(f"source_down_{index}")
+        button_row.addWidget(up)
+        button_row.addWidget(down)
+        button_row.addStretch(1)
+        card.add_layout(button_row)
+
+        # 勾选状态也标脏：用户可能只取消勾选而不动顺序
+        listing.itemChanged.connect(lambda _item: self._notify())
+        up.clicked.connect(lambda: self._move_source(listing, -1))
+        down.clicked.connect(lambda: self._move_source(listing, 1))
+        card.add_widget(self._indent(self._dim_label(i18n.tr("source_disabled_hint"))))
+
+        self._source_lists = getattr(self, "_source_lists", {})
+        self._source_lists[group] = listing
+        self._source_buttons = getattr(self, "_source_buttons", {})
+        self._source_buttons[group] = (up, down)
+        return card
+
+    @staticmethod
+    def _move_source(listing: QListWidget, delta: int) -> None:
+        """把当前选中项在同组内上/下移一格。
+
+        移动时**连勾选状态一起搬**：只搬文本会让「已禁用」的项在移动后
+        突然变成启用，那是最容易让人以为设置没保存的一种错。
+        """
+        row = listing.currentRow()
+        target = row + delta
+        if row < 0 or target < 0 or target >= listing.count():
+            return
+        item = listing.takeItem(row)
+        listing.insertItem(target, item)
+        listing.setCurrentRow(target)
+
+    def _load_source_group(self, group: str, source=None) -> None:
+        """按设置里的顺序与禁用名单重建列表。
+
+        顺序先过 ``parse_order``：它会把「配置里没写但属于默认集合」的源补到
+        末尾 —— 新版新增源时，老用户也能在列表里看到它，而不是永久缺失。
+        """
+        order_field, disabled_field, default, labels = self._SOURCE_GROUPS[group]
+        from ..net.aggregator import parse_order
+
+        listing = self._source_lists[group]
+        order = parse_order(str(getattr(source, order_field, "") or ""), default)
+        raw_disabled = str(getattr(source, disabled_field, "") or "")
+        disabled = {piece.strip().lower() for piece in raw_disabled.split(",") if piece.strip()}
+        # 重建期间屏蔽 itemChanged：否则每加一项都会触发一次 _notify，
+        # 面板一打开就是脏状态。
+        blocked = listing.blockSignals(True)
+        try:
+            listing.clear()
+            for key in order:
+                item = QListWidgetItem(i18n.tr(labels[key]))
+                item.setData(Qt.UserRole, key)
+                item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
+                item.setCheckState(Qt.Unchecked if key in disabled else Qt.Checked)
+                listing.addItem(item)
+        finally:
+            listing.blockSignals(blocked)
+
+    def _save_source_group(self, group: str, settings) -> None:
+        """把列表顺序与勾选状态写回设置字段。
+
+        顺序按列表当前排列拼串，**包含被禁用的项**：顺序表达「先试谁」，
+        禁用表达「别用它」，两者分开存，取消勾选再勾回来时顺序还在原位。
+        """
+        order_field, disabled_field, _default, _labels = self._SOURCE_GROUPS[group]
+        listing = self._source_lists[group]
+        keys: list[str] = []
+        disabled: list[str] = []
+        for row in range(listing.count()):
+            item = listing.item(row)
+            key = str(item.data(Qt.UserRole) or "")
+            if not key:
+                continue
+            keys.append(key)
+            if item.checkState() != Qt.Checked:
+                disabled.append(key)
+        setattr(settings, order_field, ",".join(keys))
+        setattr(settings, disabled_field, ",".join(disabled))
 
     def _build_lyrics_card(self) -> Card:
         """歌词卡片：输出方式（外挂 / 内嵌 / 两者）+ 自动剔除广告。"""
@@ -1608,6 +1767,8 @@ class SettingsPanel(QWidget):
             )
             self.acoustid_key_edit.setText(str(getattr(settings, "acoustid_key", "") or ""))
             self._sync_acoustid_availability()
+            for _group in self._SOURCE_GROUPS:
+                self._load_source_group(_group, settings)
             self.dedup_segments_spin.setValue(
                 int(getattr(settings, "dedup_fingerprint_segments", 3) or 3)
             )
@@ -1787,6 +1948,8 @@ class SettingsPanel(QWidget):
         settings.dedup_include_suspect = self.dedup_suspect_check.isChecked()
         settings.dedup_include_acoustid = self.dedup_acoustid_check.isChecked()
         settings.acoustid_key = self.acoustid_key_edit.text().strip()
+        for _group in self._SOURCE_GROUPS:
+            self._save_source_group(_group, settings)
         settings.dedup_fingerprint_segments = int(self.dedup_segments_spin.value())
         settings.dedup_fingerprint_seconds = int(self.dedup_seg_seconds_spin.value())
 

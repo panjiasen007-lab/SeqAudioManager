@@ -891,6 +891,64 @@ for _row in _ACOUSTID_ROWS:
     _TRANSLATIONS[_row[0]] = dict(zip(LOCALE_NAMES, _row[1:]))
 
 
+# ---------------------------------------------------------------- 数据源优先级（v1.9 P1-1）
+# 源键（netmusic/qqmusic/...）不翻译，翻译的是展示名；两者分开才能既保证配置
+# 稳定又能随时改文案。专有名词在多数语言里保持原名 —— 用户搜官方文档时需要
+# 看到能对上的词，硬译成"音乐大脑"之类只会让人找不到北。
+_SOURCE_ROWS = (
+    ("source_page_title", "数据源", "資料來源", "Sources", "データソース",
+     "데이터 소스", "Источники", "Sources", "Quellen"),
+    ("source_group_metadata", "元数据", "中繼資料", "Metadata", "メタデータ",
+     "메타데이터", "Метаданные", "Métadonnées", "Metadaten"),
+    ("source_group_lyrics", "歌词", "歌詞", "Lyrics", "歌詞",
+     "가사", "Тексты песен", "Paroles", "Songtexte"),
+    ("source_group_cover", "封面", "封面", "Cover art", "カバーアート",
+     "커버 아트", "Обложки", "Pochettes", "Cover"),
+    ("source_netmusic", "网易云音乐", "網易雲音樂", "NetEase Cloud Music",
+     "NetEase Cloud Music", "NetEase Cloud Music", "NetEase Cloud Music",
+     "NetEase Cloud Music", "NetEase Cloud Music"),
+    ("source_qqmusic", "QQ 音乐", "QQ 音樂", "QQ Music", "QQ 音楽",
+     "QQ 뮤직", "QQ Music", "QQ Music", "QQ Music"),
+    ("source_musicbrainz", "MusicBrainz", "MusicBrainz", "MusicBrainz",
+     "MusicBrainz", "MusicBrainz", "MusicBrainz", "MusicBrainz", "MusicBrainz"),
+    ("source_itunes", "iTunes", "iTunes", "iTunes", "iTunes",
+     "iTunes", "iTunes", "iTunes", "iTunes"),
+    ("source_lrclib", "LRCLIB", "LRCLIB", "LRCLIB", "LRCLIB",
+     "LRCLIB", "LRCLIB", "LRCLIB", "LRCLIB"),
+    ("source_coverart", "Cover Art Archive", "Cover Art Archive",
+     "Cover Art Archive", "Cover Art Archive", "Cover Art Archive",
+     "Cover Art Archive", "Cover Art Archive", "Cover Art Archive"),
+    ("source_candidate", "匹配结果自带图片", "比對結果自帶圖片",
+     "Image from the match", "マッチ結果の画像", "매치 결과의 이미지",
+     "Изображение из результата", "Image du résultat",
+     "Bild aus dem Treffer"),
+    ("source_move_up", "上移", "上移", "Move up", "上へ",
+     "위로", "Вверх", "Monter", "Nach oben"),
+    ("source_move_down", "下移", "下移", "Move down", "下へ",
+     "아래로", "Вниз", "Descendre", "Nach unten"),
+    # 这句承担解释职责：用户会担心「取消勾选是不是就再也用不了这个源」，
+    # 必须明确说清禁用只作用于自动接力。
+    ("source_disabled_hint",
+     "取消勾选可禁用该源：禁用后不参与自动接力，手动「重新匹配」时仍可选择。",
+     "取消勾選可停用該來源：停用後不參與自動接力，手動「重新比對」時仍可選擇。",
+     "Uncheck to disable a source: it is skipped in automatic fallback,"
+     " but manual re-match can still use it.",
+     "チェックを外すとそのソースを無効にできます。自動フォールバックでは使われませんが、"
+     "手動の「再マッチング」では選択できます。",
+     "체크를 해제하면 해당 소스를 사용하지 않습니다. 자동 대체에서는 제외되지만"
+     " 수동 '다시 매칭'에서는 선택할 수 있습니다.",
+     "Снимите флажок, чтобы отключить источник: он не участвует в автоматическом"
+     " переборе, но доступен при ручном «Сопоставить заново».",
+     "Décochez pour désactiver une source : elle est ignorée lors du basculement"
+     " automatique, mais reste disponible via « Relancer la correspondance ».",
+     "Abwählen deaktiviert eine Quelle: sie wird beim automatischen Wechsel"
+     " übersprungen, bleibt aber bei manueller Neuzuordnung wählbar."),
+)
+
+for _row in _SOURCE_ROWS:
+    _TRANSLATIONS[_row[0]] = dict(zip(LOCALE_NAMES, _row[1:]))
+
+
 
 # ---------------------------------------------------------------- 接口
 

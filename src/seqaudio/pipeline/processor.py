@@ -27,6 +27,7 @@ from ..core.config import Settings
 from ..core.model import ConflictMode, LyricsMode, Tags, Track, TrackStatus
 from ..core.probe import guess_album_from_folder, guess_from_filename
 from ..core.report import RunSummary
+from ..net import aggregator
 from ..net.http import DiskCache, HttpClient
 from .matcher import Matcher, MatchResult
 
@@ -67,6 +68,34 @@ class BatchStats:
         用 ``time.time()`` 而不是 ``time.monotonic()``：``started_at`` 直接进了``BatchStats`` 的数据类字段，可能在日志里被打印出来给人看，墙钟时间更有意义；单次批处理跨系统时钟跳变的概率可忽略。
         """
         return time.time() - self.started_at
+
+
+def _effective_order(settings, order_field: str, disabled_field: str,
+                     default: tuple[str, ...]) -> tuple[str, ...]:
+    """把「用户顺序 + 禁用名单」合成实际用的接力顺序。
+
+    组合成**一个**结果而不是让 aggregator 自己再看一遍禁用名单：禁用是设置层
+    的概念（它同时服务于「设置页显示勾选状态」），让 net 层也认识它会把配置
+    结构泄漏进传输层。这里合完，下游只看到一个纯顺序元组。
+
+    顺序与禁用的语义区别在这里落地：顺序决定「先试谁」，禁用直接**移出**
+    接力链。产品要求「禁用后手动『重新匹配』仍可选」，那是另一个入口的事，
+    与本函数无关。
+    """
+    order = aggregator.parse_order(str(getattr(settings, order_field, "") or ""), default)
+    raw_disabled = str(getattr(settings, disabled_field, "") or "")
+    disabled = {piece.strip().lower() for piece in raw_disabled.split(",") if piece.strip()}
+    if not disabled:
+        return order
+    kept = tuple(key for key in order if key not in disabled)
+    if kept:
+        return kept
+    # 全被禁掉时退回默认顺序，并**留下一条 warning**：返回空元组会被 aggregator
+    # 当成「没配置」而同样回退到默认（空元组是假值），效果一样却毫无痕迹；
+    # 而「匹配永远返回空」会让用户以为软件坏了。两条路都不理想，所以选可解释的
+    # 那条 —— 至少日志里能查到「你把所有源都关了」。
+    log.warning("数据源全部被禁用，本次回退到默认顺序：%s", default)
+    return tuple(default)
 
 
 class Processor:
@@ -135,6 +164,15 @@ class Processor:
             use_itunes=s.use_itunes,
             use_netmusic=s.use_netmusic,
             use_qqmusic=s.use_qqmusic,
+            metadata_order=_effective_order(
+                s, "metadata_source_order", "metadata_sources_disabled",
+                aggregator.DEFAULT_METADATA_ORDER),
+            lyrics_order=_effective_order(
+                s, "lyrics_source_order", "lyrics_sources_disabled",
+                aggregator.DEFAULT_LYRICS_ORDER),
+            cover_order=_effective_order(
+                s, "cover_source_order", "cover_sources_disabled",
+                aggregator.DEFAULT_COVER_ORDER),
         )
 
     def emit(self, kind: str, payload: object) -> None:

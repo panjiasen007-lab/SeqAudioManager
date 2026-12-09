@@ -75,8 +75,8 @@ def main() -> int:
         print("✗ QSS 未使用所选字体")
         ok = False
     # v1.6.1 按用户反馈重构：队列并入主表格、歌词挪到底部 —— 右侧 = 详情/参数；
-    # 参数面板 = 匹配 / 歌词 / 写入 / 外观 / 播放
-    if window.right_tabs.count() != 2 or window.settings_panel.tabs.count() != 5:
+    # 参数面板 = 匹配 / 歌词 / 写入 / 数据源 / 外观 / 播放（v1.9 P1-1 新增「数据源」）
+    if window.right_tabs.count() != 2 or window.settings_panel.tabs.count() != 6:
         print("✗ 右侧/参数分页数量不对：",
               window.right_tabs.count(), window.settings_panel.tabs.count())
         ok = False
