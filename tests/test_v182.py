@@ -6,7 +6,7 @@
 * 随包字体精简为 8 款：choices 恰好 8、被删字体回退默认、资产文件同步。
 * 「字体与外观」页预览 label 移除后面板构建正常。
 * 迷你播放条左上角旋转封面：控件存在、播放态旋转、暂停缓停、封面随曲目更新。
-* 版本号三处一致为 1.8.2。
+* 版本号三处一致。
 
 运行：``PYTHONPATH=src python -m pytest tests/test_v182.py -q``
 """
@@ -310,7 +310,7 @@ class TestMiniSpinCover(unittest.TestCase):
 
 
 class TestVersion182(unittest.TestCase):
-    """三处版本号一致，且都是 1.8.2。"""
+    """三处版本号一致（期望值取包内 ``__version__``，守的是不漂移）。"""
 
     def test_versions_are_consistent(self) -> None:
         import seqaudio
@@ -325,10 +325,10 @@ class TestVersion182(unittest.TestCase):
         with open(ROOT / "pyproject.toml", "rb") as handle:
             pyproject = tomllib.load(handle)
 
-        self.assertEqual(seqaudio.__version__, "1.8.2")
-        self.assertEqual(meta.VERSION, "1.8.2")
-        self.assertEqual(meta.PAYLOAD, "音序管家-v1.8.2-x86-x64.7z")
-        self.assertEqual(pyproject["project"]["version"], "1.8.2")
+        expected = seqaudio.__version__
+        self.assertEqual(meta.VERSION, expected)
+        self.assertEqual(meta.PAYLOAD, f"音序管家-v{expected}-x86-x64.7z")
+        self.assertEqual(pyproject["project"]["version"], expected)
 
 
 if __name__ == "__main__":

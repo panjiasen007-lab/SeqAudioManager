@@ -54,14 +54,32 @@ class QuarantineEntry:
 
     @property
     def exists(self) -> bool:
+        """隔离区里的那份文件**现在**还在不在磁盘上。
+
+        不查数据库、不做缓存，每次都 ``Path.exists()``：文件可能被用户在资源管理器里手动删掉、被别的清理工具带走、或还原后由 ``purge`` 标记 —— 缓存这个结果就会出现「列表说还在，还原时报文件丢失」。
+        ``total_size`` 也靠它过滤，否则会把已经不在的文件的体积重复计入。
+        """
         return Path(self.stored).exists()
 
     @property
     def size_text(self) -> str:
+        """把字节数格式化成人读的大小。
+
+        只是 ``human_size(self.size)`` 的别名：界面表格按属性名取值，没有这个 property 就得在渲染层到处写 ``human_size(entry.size)``，而格式化规则（1 位小数、B 不带小数）应该只有一份。
+        """
         return human_size(self.size)
 
 
 def human_size(value: float) -> str:
+    """字节数 → ``1.5 MB`` 这类人读文本。
+
+    两个细节：
+
+    * ``max(0, value)`` —— 未知体积会以 ``-1`` 的形式传进来（``stat`` 失败），不钳制就会显示 ``-1.0 B``；
+    * **只有 B 不带小数**，其余保留 1 位 —— ``512.0 B`` 看起来很别扭，而 ``1 MB`` 又丢掉了 MB 与 GB 之间的精度。
+
+    循环到 ``units[-1]``（TB）就停：再大也不进 PB，磁盘容量还没到这个量级，多一级只会让格式化分支更难读。
+    """
     units = ("B", "KB", "MB", "GB", "TB")
     size = float(max(0, value))
     for unit in units:
@@ -72,6 +90,11 @@ def human_size(value: float) -> str:
 
 
 def quarantine_root() -> Path:
+    """隔离区根目录（不存在就建）。
+
+    每次调用都 ``mkdir(exist_ok=True)``：用户可能为了省空间手动删掉了整个 quarantine 文件夹，而下次隔离操作不该因此失败。
+    ``exist_ok=True`` 也顺带挡住多线程同时创建时的 ``FileExistsError``。
+    """
     root = paths.data_dir() / "quarantine"
     root.mkdir(parents=True, exist_ok=True)
     return root
@@ -146,12 +169,23 @@ class QuarantineStore:
     """
 
     def __init__(self, root: Optional[Path] = None):
+        """定位隔离区并保证目录存在。
+
+        ``root`` 参数是给测试用的注入口 —— 传临时目录后整套隔离/还原逻辑可以完全不碰用户真实数据。
+        manifest 路径固定为 ``root/manifest.json``，不与数据文件混在同一层，方便整目录打包带走。
+        """
         self.root = Path(root) if root else quarantine_root()
         self.root.mkdir(parents=True, exist_ok=True)
         self.manifest_path = self.root / "manifest.json"
 
     # ---- 读写
     def entries(self, *, include_purged: bool = False) -> list[QuarantineEntry]:
+        """读出全部记录（默认不含已清除的）。
+
+        ``QuarantineEntry(**item)`` 包在 ``try/except TypeError`` 里：manifest 是纯 JSON，用户手动编辑过、或旧版本写入了本版本没有的字段时，构造会抛 ``TypeError``（多余的关键字参数）。这里**跳过坏记录而不是整体失败** —— 一条记录坏了不该让整个隔离区列表打不开。
+
+        ``include_purged`` 默认 ``False``：还原与彻底删除都把 ``purged`` 置真，这些记录留在 manifest 里只作为审计痕迹，不该出现在「隔离区」列表里 —— 否则用户会看到一堆「明明已经删了」的条目。
+        """
         raw = self._load()
         result = []
         for item in raw:
@@ -165,6 +199,11 @@ class QuarantineStore:
         return result
 
     def _load(self) -> list[dict]:
+        """读 manifest 原始 JSON 列表；任何异常当作空列表。
+
+        ``isinstance(data, list)`` 判断不能省：文件可能是合法 JSON 但是个 dict 或字符串（手改、或被别的程序覆盖），后面 ``raw.extend`` / 下标赋值会炸。
+        读失败返回 ``[]`` 而不是抛 —— 隔离区是兜底功能，manifest 坏了大不了当作没有历史记录，不能让它把清理流程整个卡死。
+        """
         try:
             data = json.loads(self.manifest_path.read_text(encoding="utf-8"))
             return data if isinstance(data, list) else []
@@ -172,16 +211,33 @@ class QuarantineStore:
             return []
 
     def _flush(self, entries: list[dict]) -> None:
+        """整表原子写回 manifest。
+
+        先写 ``.json.tmp`` 再 ``os.replace``：一次清理 200 个文件时，边写边崩会留下半条记录，还原时反而找不到文件。原子替换保证「要么是旧的完整表，要么是新的完整表」。
+
+        这也是本类注释里说的「整表替换而不是追加」的落地点 —— ``_append`` / ``_update`` 都是先在内存里改完整表再调这里。
+        """
         tmp = self.manifest_path.with_suffix(".json.tmp")
         tmp.write_text(json.dumps(entries, ensure_ascii=False, indent=2), encoding="utf-8")
         os.replace(tmp, self.manifest_path)
 
     def _append(self, new_entries: list[QuarantineEntry]) -> None:
+        """把新记录追加到 manifest 末尾（读全表 → 扩表 → 整表写回）。
+
+        不做「只写新增部分」的优化：manifest 可能已有几千条，但一次清理新增的是几百条，全量重写（几十 KB）远比处理追加的边界情况便宜。
+
+        ``asdict`` 把 dataclass 转成 dict —— manifest 必须保持纯 JSON 可序列化，直接塞 dataclass 会 ``TypeError``。
+        """
         raw = self._load()
         raw.extend(asdict(e) for e in new_entries)
         self._flush(raw)
 
     def _update(self, entry: QuarantineEntry) -> None:
+        """按 ``entry_id`` 就地替换一条记录；找不到就追加。
+
+        ``for...else`` 的 ``else`` 是这行的关键：没有 break 说明整表里没有这个 id（比如 manifest 被重建过），此时追加而不是静默丢弃 —— ``restore`` / ``purge`` 改完状态后必须能落进文件，否则下次读出来还是「未还原」，用户会以为操作没生效。
+        只替换第一条匹配：``entry_id`` 由 ``批次号-序号`` 构成，设计上唯一。
+        """
         raw = self._load()
         for index, item in enumerate(raw):
             if item.get("entry_id") == entry.entry_id:
@@ -267,6 +323,19 @@ class QuarantineStore:
 
     # ---- 还原 / 清除
     def restore(self, entry: QuarantineEntry) -> tuple[bool, str]:
+        """把一条记录还原回原位置。
+
+        三种失败/降级：
+
+        * 隔离区里那份不见了 → 直接报错，不改状态；
+        * **原位置已被新文件占用** → 退到同目录的 ``名字 (已恢复).扩展名``，绝不覆盖。用户隔离后可能又下载了同名文件，覆盖等于无条件销毁数据；
+        * 移动抛 ``OSError``（跨盘、只读、文件被占用）→ 返回原因，状态不动。
+
+        附属文件（``.lrc`` / ``.cue`` 等）跟着回去，且按**目标**文件的 stem 重命名 —— 还原到 ``(已恢复)`` 名字时，歌词必须跟着改成新名字，否则播放器找不到它。
+        单条附属文件失败只吞掉，不影响主文件的还原结果。
+
+        成功后置 ``restored_at`` 与 ``purged=True``：``purged`` 的语义是「这条记录已经不在隔离区里了」，还原与彻底删除都算离开。
+        """
         stored = Path(entry.stored)
         if not stored.exists():
             return False, "隔离区内的文件已丢失"
@@ -315,6 +384,12 @@ class QuarantineStore:
         return True, "已彻底删除"
 
     def purge_batch(self, batch: str) -> int:
+        """整批彻底删除，返回删掉的条数。
+
+        逐条走 ``purge`` 而不是直接 ``rmtree``：manifest 要同步更新，而且单条删除失败（文件被占用）不该让整批停下 —— ``purge`` 内部各自处理。
+
+        删完检查批次目录是否空了，空则 ``rmdir``。用 ``rmdir`` 而非 ``shutil.rmtree``：目录里若还有未被 manifest 记录的文件（异常残留），``rmdir`` 会失败并被吞掉，数据不会被无声销毁。
+        """
         count = 0
         for entry in self.entries():
             if entry.batch == batch and self.purge(entry)[0]:
@@ -329,9 +404,20 @@ class QuarantineStore:
         return count
 
     def total_size(self) -> int:
+        """隔离区里仍然存在的文件总体积。
+
+        ``if e.exists`` 过滤是关键：``sum`` 无脑累加会把「记录还在但文件已被手动删掉」的体积也算进去，界面上显示的占用与资源管理器对不上。
+        用列表里记的 ``size`` 而不是现查 ``stat()``：隔离后文件不再变动，省掉几百次系统调用。
+        """
         return sum(e.size for e in self.entries() if e.exists)
 
     def batches(self) -> dict[str, list[QuarantineEntry]]:
+        """按批次分组，**新的排前面**。
+
+        批次号是 ``%Y%m%d-%H%M%S`` 格式，字典序等价于时间序，所以 ``sorted(reverse=True)`` 就能让最近一次清理排在最前 —— 不需要解析时间戳。
+
+        空批次归到 ``"unknown"``：旧 manifest 或手工构造的记录可能没有 batch，用空串当键在界面上会显示成一行空白分组。
+        """
         grouped: dict[str, list[QuarantineEntry]] = {}
         for entry in self.entries():
             grouped.setdefault(entry.batch or "unknown", []).append(entry)

@@ -48,6 +48,12 @@ def apply_titlebar(
         hwnd_value = wintypes.HWND(int(hwnd))
 
         def _set(attr: int, value: int) -> None:
+            """调用 ``DwmSetWindowAttribute`` 设置一个窗口属性。
+
+            包成闭包是因为 DWM 的每个属性都要构造一个 ``c_int`` 并传指针，
+            属性值不匹配时 API 会返回非零错误码 —— 这里不检查返回值：
+            标题栏配色属于外观增强，失败（旧系统/被禁用 DWM）应当静默降级。
+            """
             data = ctypes.c_int(value)
             dwmapi.DwmSetWindowAttribute(
                 hwnd_value, attr, ctypes.byref(data), ctypes.sizeof(data)

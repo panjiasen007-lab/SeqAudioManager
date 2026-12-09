@@ -48,7 +48,6 @@ from .devices import (
     NoOutputDeviceError,
     RateUnsupportedError,
     device_by_index,
-    pick_rate,
     resolve_device,
     sounddevice,
 )
@@ -85,6 +84,17 @@ class OutputConfig:
     explicit_format: bool = False
 
     def __post_init__(self) -> None:
+        """把「旧布尔字段」与「新模式枚举」对齐成一致状态。
+
+        两套表示共存的起因是 v1.6 → v1.7 的迁移：老代码只认 ``exclusive`` 布尔，新代码只读 ``mode`` 枚举。两边都保留，且在这个唯一入口里同步：
+
+        * ``mode`` 先规范化（非法值落到 ``SHARED``）；
+        * ``exclusive=True`` 且 ``mode`` 仍是默认 ``SHARED`` → 当成宽松 ``EXCLUSIVE``。  这条镜像不能省：v1.6 的调用方只会传布尔，不迁移就等于「勾了独占实际按共享开」；
+        * 反向再写回 ``exclusive``，让老调用方读到的值与新模式一致；
+        * ``mode.explicit_format`` 时强制 ``explicit_format=True`` —— 严格独占的语义就是「PortAudio 必须原样接受这个格式」，不允许调用方关掉。
+
+        ``__post_init__`` 是唯一的收口点：字段可能由构造参数、``replace()``、或反序列化三种方式设进来，只有它会在这三条路径上都跑到。
+        """
         self.mode = normalize_output_mode(self.mode)
         if self.exclusive and self.mode is OutputMode.SHARED:
             # 旧字段镜像：v1.6 的 `exclusive=True` 一律视为宽松独占
@@ -95,6 +105,10 @@ class OutputConfig:
 
     @property
     def mode_label(self) -> str:
+        """模式的中文/本地化展示名。
+
+        转给 ``OutputMode.mode_label``：文案只定义在枚举里一处，这个属性只是让「配置对象自己会说自己是什么模式」，避免界面上到处写 ``self.config.mode.mode_label``。
+        """
         return self.mode.mode_label
 
 
@@ -209,6 +223,14 @@ class AudioOutput:
         latency: str | float = "high",
         hook: Optional[DspHook] = None,
     ) -> None:
+        """建输出对象（**不打开 PortAudio 流**）。
+
+        ``mode`` 同时接受枚举与字符串，因为调用方有两条来源：引擎内部用枚举，配置反序列化出来是字符串。
+
+        构造期只做「记录请求值」这一件事，真正的开流在 ``start()`` / ``prepare()`` 里。这不是风格问题：构造时开设备会把「创建对象」和「有没有可用声卡」绑在一起 —— 没有声卡时连对象都造不出来，而引擎需要在「还没选设备」的阶段就持有输出对象。
+
+        请求值（``_mode_requested``）与实际值（``_mode_actual``）分开存，注释里点明的原因很关键：v1.6 把请求值当实际值上报，勾了独占但 PortAudio 降级成共享时，界面照样显示「独占」—— 这是会骗人的。
+        """
         self.ring = ring
         self._device = device
         self._backend = backend
@@ -258,22 +280,50 @@ class AudioOutput:
 
     @property
     def paused(self) -> bool:
+        """当前是否处于「暂停」状态（流仍开着，回调写静音）。
+
+        ``bool(self._paused)`` 而不是直接返回：``_paused`` 由回调线程读写、由控制线程查询，返回一份值拷贝避免调用方拿到引用后在别处改它。
+
+        与 ``is_open`` 的区别要分清：暂停时流是开着的。停止（``stop()``）才关流，暂停只是让回调改写信静音块 —— 这样继续播放不需要重新开流、重新协商格式，是「瞬时」的。
+        """
         return bool(self._paused)
 
     @property
     def config(self) -> Optional[OutputConfig]:
+        """实际生效的输出配置（流未打开时为 ``None``）。
+
+        是 ``_config`` 而不是构造时传进来的请求参数：``prepare()`` 会按设备能力改写采样率/块大小，真正打开流之后这些才算确定。界面上「实际 48000 Hz / 独占降级为共享」这类信息必须取自这里，不能取用户设置。
+
+        返回 ``Optional`` 是必要的：调用方（信号路径面板、日志）在流未打开时也会读它，返回一个假的默认配置比返回 ``None`` 更危险 —— 那会让界面显示一条并不存在的输出链路。
+        """
         return self._config
 
     @property
     def device_info(self) -> Optional[DeviceInfo]:
+        """流实际绑定的设备信息（未打开时为 ``None``）。
+
+        注意是**实际绑定**的设备，不是用户在下拉框里选的那个。PortAudio 在设备列表变化（拔插 USB DAC、ASIO 驱动重载）时会选到索引偏移后的另一个设备，两者不总相同 —— 排查「声音从显示器喇叭出来」这类问题，唯一可信的据就是这个属性。
+        """
         return self._device_info
 
     @property
     def underruns(self) -> int:
+        """欠载（underrun）累计次数。
+
+        欠载 = 回调来取数据时环形缓冲不够，PortAudio 用静音补齐。听感上是「咔哒」或一小段空白，而很多用户会误报成「文件有问题」。这个计数是判断「是缓冲设置太小/CPU 跟不上」的唯一客观依据。
+
+        ``int()`` 包一层：这个值由回调线程自增，返回一份快照避免调用方读到自增到一半的中间态。
+        """
         return int(self._underruns)
 
     @property
     def frames_out(self) -> int:
+        """已送出的总帧数（每声道计）。
+
+        用来交叉验证播放位置：解码器认为「应该播到第 N 帧」而输出只送出 M 帧时，差值就是缓冲深度。位置显示与实际听感对不上时，拿这个值和环形缓冲的剩余量一起看就能定位是哪一层的问题。
+
+        同样 ``int()`` 取快照 —— 它由回调线程自增。
+        """
         return int(self._frames_out)
 
     @property
@@ -641,6 +691,15 @@ class AudioOutput:
         self.stop()
 
     def _teardown_stream(self) -> None:
+        """关掉并丢弃流句柄（**先清引用再关**）。
+
+        ``self._stream = None`` 提到 ``stream.close()`` 之前，这个顺序是刻意的：
+        ``close()`` 内部要等回调线程退出，而回调里可能检查 ``is_open``。若先关再清引用，中间那段时间 ``is_open`` 会返回 ``True``（引用还在），回调可能继续往一个已关闭的流写数据 —— 表现为退出时偶发崩溃。
+
+        ``stream is None`` 提前返回让本方法幂等：``stop()`` 与 ``__del__`` 都可能调它，重复调用不该报错。
+
+        ``except Exception`` 只 ``log.debug``：关流失败时已经无力回天 —— 流句柄即将被 GC，此时抛异常只会打断上层的清理流程（比如让引擎的「切设备」中途停住）。debug 级别而非 warning：这类错误在 Windows 上退出时很常见且无害，不值得刷日志。
+        """
         stream = self._stream
         self._stream = None
         if stream is None:
@@ -657,6 +716,11 @@ class AudioOutput:
         self._paused = True
 
     def resume(self) -> None:
+        """从暂停中继续（不重开流）。
+
+        只清一个布尔：回调下一拍就不再写静音块，直接从环形缓冲取真实数据。
+        因为流一直开着、格式没变、缓冲没丢，所以恢复是**下一块**的事，不需要任何重新协商 —— 这也是「暂停用静音而不是关流」这个设计的目的。
+        """
         self._paused = False
 
     def set_volume(self, db: float) -> None:

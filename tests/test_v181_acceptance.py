@@ -1206,9 +1206,18 @@ def _bridge_snapshot(*, source: str, codec: str, rate: int) -> dict[str, Any]:
 
 
 class TestVersionConsistency(unittest.TestCase):
-    """四处版本号必须一致为 1.8.2（PRD P0-4）。"""
+    """四处版本号必须一致（PRD P0-4）。
 
-    EXPECTED = "1.8.2"
+    这里的期望值取自 ``seqaudio.__version__`` 而不是写死字面量：
+    本条断言要守的是「四处不能漂移」，不是「版本必须停在某个号」。
+    写死的话每次发版都要改一遍测试，反而掩盖了真正的漂移信号。
+    """
+
+    @property
+    def EXPECTED(self) -> str:
+        import seqaudio
+
+        return seqaudio.__version__
 
     def test_pyproject(self) -> None:
         text = (ROOT / "pyproject.toml").read_text(encoding="utf-8")

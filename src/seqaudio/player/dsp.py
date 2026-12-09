@@ -124,6 +124,11 @@ class GainStage:
     """软件音量：一次标量乘法，0 dB 时完全不动缓冲区。"""
 
     def __init__(self, db: float = 0.0) -> None:
+        """建增益级并立刻按传入 dB 定标。
+
+        三个字段分开存：``_db`` 给界面显示、``_linear`` 给回调做乘法、``_muted`` 
+        给极端衰减走快路径。回调里能少一次 ``10**`` 就少一次。
+        """
         self._db = 0.0
         self._linear = 1.0
         self._muted = False
@@ -131,10 +136,12 @@ class GainStage:
 
     @property
     def db(self) -> float:
+        """当前增益（dB），供界面与信号路径面板显示。"""
         return self._db
 
     @property
     def linear(self) -> float:
+        """当前线性系数（回调实际乘的那个数）。"""
         return self._linear
 
     @property
@@ -143,13 +150,26 @@ class GainStage:
         return self._muted or abs(self._linear - 1.0) > 1e-9
 
     def set_db(self, db: float) -> None:
+        """设增益（钳到 -120…+24 dB），同步算好线性系数与静音标志。
+
+        -120 dB 到 +24 dB 是产品给的滑杆范围；再往下算出来的系数已经小于浮点
+        有效位，直接按静音处理（``_muted``）比乘一个 1e-6 更省也更快。
+        """
         value = max(-120.0, min(24.0, float(db)))
         self._db = value
         self._linear = db_to_linear(value)
         self._muted = value <= DB_FLOOR_MUTE
 
     def process(self, buf: np.ndarray) -> None:
-        """就地乘增益；不分配。"""
+        """就地乘增益（不分配新数组，零拷贝）。
+
+        ``buf *= np.float32(...)`` 而不是 ``buf = buf * g``：回调线程每秒要
+        跑几十次，每次分配新数组会持续制造垃圾并可能触发 GC 停顿 ——
+        在音频回调里一次 GC 停顿就是一个能听出来的爆音。
+
+        静音走 ``buf.fill(0)`` 而不把增益设为 0：直接填零少一次浮点乘法，
+        也避开了 ``-inf dB`` 换算成线性 0 时的边界处理。
+        """
         if not self.active:
             return
         if self._muted:
@@ -175,6 +195,12 @@ class BiquadEq:
         bands_hz: Sequence[float] = EQ_BANDS_HZ,
         q: float = EQ_Q,
     ) -> None:
+        """建 EQ：记住频点、Q 值、各段增益，其余状态留空等 ``prepare()``。
+
+        ``prepare()`` 之后才有效的字段全部显式置空/置零，是为了让
+        ``prepared`` 属性有可靠的判据 —— 回调里 ``_response is None`` 就必须直通，
+        不能拿半初始化状态去算。
+        """
         self._bands = tuple(float(f) for f in bands_hz)
         self._q = float(q)
         self._gains: tuple[float, ...] = self._normalize_gains(gains_db)
@@ -194,6 +220,12 @@ class BiquadEq:
     # ------------------------------------------------------------ 配置
 
     def _normalize_gains(self, gains: Optional[Sequence[float]]) -> tuple[float, ...]:
+        """把任意长度的增益序列规整成恰好等于段数：缺的补 0，多的截断，逐段钳到
+        ``EQ_MIN_DB``/``EQ_MAX_DB``，非数值当 0。
+
+        不抛异常是刻意的：增益可能来自配置文件（人工手改）或旧版本存档，数量对不上
+        是常态。EQ 静默按 0 dB 处理总比整机启动失败好。
+        """
         values = list(gains or [])
         count = len(self._bands)
         cleaned: list[float] = []
@@ -208,14 +240,17 @@ class BiquadEq:
 
     @property
     def gains(self) -> list[float]:
+        """返回各段增益的拷贝，防止调用方改到内部元组。"""
         return list(self._gains)
 
     @property
     def prepared(self) -> bool:
+        """是否已完成 ``prepare()``（频响数组已算好）。回调靠它判断能否动手。"""
         return self._response is not None
 
     @property
     def enabled(self) -> bool:
+        """启用且已就绪才算「可以跑」。只启用未就绪时仍要直通。"""
         return self._enabled and self.prepared
 
     @property
@@ -224,6 +259,7 @@ class BiquadEq:
         return self.enabled and any(abs(g) > 1e-9 for g in self._gains)
 
     def set_enabled(self, enabled: bool) -> None:
+        """开关 EQ。只改标志位，不重建频响 —— 频响与开关无关。"""
         self._enabled = bool(enabled)
 
     def set_gains(self, gains: Sequence[float]) -> None:
@@ -365,6 +401,11 @@ class RampController:
     """
 
     def __init__(self, ramp_ms: int = RAMP_MS_DEFAULT) -> None:
+        """建斜坡控制器：状态复位到 1.0（不做淡变），包络与索引数组留空等 ``prepare()``。
+
+        ``_index``/``_env`` 在 ``prepare()`` 里一次性预分配，之后每次回调只做
+        「乘 + 加」—— 回调里绝不能出现 ``np.arange``。
+        """
         self._ramp_ms = 0
         self._sample_rate = 0
         self._block_frames = BLOCK_FRAMES_DEFAULT
@@ -381,14 +422,17 @@ class RampController:
 
     @property
     def ramp_ms(self) -> int:
+        """斜坡时长（毫秒），供界面显示与快照。"""
         return self._ramp_ms
 
     @property
     def gain(self) -> float:
+        """当前包络值（0~1），快照与调试用。"""
         return self._gain
 
     @property
     def active(self) -> bool:
+        """是否正在斜坡中。为假且未静音时整条斜坡零开销。"""
         return self._active
 
     @property
@@ -397,9 +441,19 @@ class RampController:
         return self._target <= 0.0 and self._gain <= 0.0
 
     def set_ramp_ms(self, ramp_ms: int) -> None:
+        """设斜坡时长，钳到 1~5 ms 的产品范围。
+
+        超过 5 ms 就变成可听的淡出了，那属于淡变模块的职责；低于 1 ms 消不掉
+        波形突变的爆音。
+        """
         self._ramp_ms = max(RAMP_MS_MIN, min(RAMP_MS_MAX, int(ramp_ms)))
 
     def prepare(self, sample_rate: int, block_frames: int) -> None:
+        """按采样率与块长预分配索引与包络数组，并算出斜坡总帧数。
+
+        ``_ramp_frames`` 取整后下限 1：极低采样率 + 1 ms 时可能算出 0，
+        那样 ``_step`` 会变成除零。
+        """
         rate = int(sample_rate)
         frames = int(block_frames) if int(block_frames) > 0 else BLOCK_FRAMES_DEFAULT
         self._sample_rate = rate
@@ -438,6 +492,7 @@ class RampController:
         self._active = False
 
     def reset(self) -> None:
+        """复位到「无斜坡、增益 1.0」的初始状态（切歌时用）。"""
         self._gain = 1.0
         self._target = 1.0
         self._active = False
@@ -445,6 +500,16 @@ class RampController:
     # ---- 处理 ----
 
     def process(self, buf: np.ndarray) -> None:
+        """就地乘包络。两条路径：
+
+        * 不在斜坡中：若已淡出到位就**继续写静音** —— 斜坡不是一次性装饰，否则从
+          淡出结束到真正停流之间的那几块会把原音漏出去，正好是用户点暂停时的一声响；
+        * 在斜坡中：按 ``_gain + _step * index`` 逐帧算包络，``clip`` 到 0~1 防止
+          浮点误差越界，再把末值存回去作为下一块的起点。
+
+        ``count > used`` 的分支理论不可达（块长由同一处配置决定），但留着兜底：
+        真发生了就按终点值统一乘，至少不会漏掉后半块。
+        """
         if not self._active:
             if self.muted and buf.size:
                 # 淡出走完之后必须**继续**写静音：斜坡不是"一次性装饰"，
@@ -487,6 +552,11 @@ class DspChain:
         ramp_ms: int = RAMP_MS_DEFAULT,
         enabled: bool = True,
     ) -> None:
+        """按参数拼好固定链：增益 → EQ → 斜坡。
+
+        全部用关键字参数（``*`` 之后）：这条链的字段太多，位置传参极易把
+        ``eq_enabled`` 和 ``ramp_ms`` 搞混，而两者的类型恰好都能收 int，错了不报错。
+        """
         self.gain = GainStage(gain_db)
         self.eq = BiquadEq(eq_gains)
         self.ramp = RampController(ramp_ms)
@@ -505,10 +575,17 @@ class DspChain:
 
     @property
     def sample_rate(self) -> int:
+        """当前采样率（未 ``prepare()`` 时为 0）。"""
         return self._sample_rate
 
     @property
     def block_frames(self) -> int:
+        """当前回调块长（帧）。
+
+        EQ 的滤波器按块处理，块长在运行期会随输出设备与缓冲设置变化，
+        滤波器必须据此重建内部状态 —— 沿用上一块长的残留样本会让切换
+        缓冲后出现一小段可闻的失真。
+        """
         return self._block_frames
 
     def prepare(
@@ -523,26 +600,41 @@ class DspChain:
         self.ramp.prepare(self._sample_rate, self._block_frames)
 
     def set_enabled(self, enabled: bool) -> None:
+        """开关整条链（直通 / 处理）。"""
         self._enabled = bool(enabled)
 
     def set_gain_db(self, db: float) -> None:
+        """设软件音量增益（dB）。"""
         self.gain.set_db(db)
 
     def set_eq_enabled(self, enabled: bool) -> None:
+        """开关 EQ 环节（运行中可切，不必重开流）。
+
+        只转发给 ``eq`` 而不动其他环节：音量与全局旁路是独立的两级，
+        把「关 EQ」实现成「整链旁路」会让用户关掉 EQ 之后连软件音量也失效。
+        """
         self.eq.set_enabled(bool(enabled))
 
     def set_eq_gains(self, gains: Sequence[float]) -> None:
+        """更新 31 段增益并重算频响（GUI 线程）。"""
         self.eq.set_gains(gains)
 
     def set_ramp_ms(self, ramp_ms: int) -> None:
+        """改斜坡时长；已 ``prepare()`` 过则立即重新预分配。
+
+        必须重算 ``_ramp_frames`` —— 它由采样率与毫秒数共同决定，只改毫秒数不重算，
+        斜坡会按旧帧数跑，时长就对不上界面上的数字。
+        """
         self.ramp.set_ramp_ms(ramp_ms)
         if self._sample_rate > 0:
             self.ramp.prepare(self._sample_rate, self._block_frames)
 
     def arm_fade_in(self) -> None:
+        """请求在回调里淡入到 1.0（开始播放/取消暂停时）。"""
         self.ramp.arm("in")
 
     def arm_fade_out(self) -> None:
+        """请求在回调里淡出到 0.0（暂停/停止前）。"""
         self.ramp.arm("out")
 
     def reset_state(self) -> None:

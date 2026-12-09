@@ -28,6 +28,11 @@ class InspectorPanel(QWidget):
     spectrumRequested = Signal()
 
     def __init__(self, parent: Optional[QWidget] = None):
+        """构建右侧「曲目详情」面板（空态 + 可滚动的信息区）。
+
+        空态与滚动区互斥显示：选中前显示一句引导，选中后整体切换成详情，
+        比「显示一堆空字段」清楚得多。
+        """
         super().__init__(parent)
         self._track: Optional[Track] = None
 
@@ -141,6 +146,15 @@ class InspectorPanel(QWidget):
         self.scroll.setWidget(body)
 
     def _apply_theme_styles(self) -> None:
+        """按当前主题重刷面板内各标签的内联样式。
+
+        这些标签的配色来自 ``theme`` 常量而非 QSS 类：详情面板的文字层级
+        （标题/歌手/专辑/附加信息）需要在同一块区域里精确控制明度，
+        用 QSS 选择器写会侵入全局样式表。
+
+        因此切主题后必须调这个函数 —— QSS 重设不会覆盖已设的内联样式，
+        不重刷面板会停留在旧主题的配色上。
+        """
         self.title.setStyleSheet(f"color:{theme.FG}; font-size:15px; font-weight:700;")
         self.artist.setStyleSheet(f"color:{theme.FG_DIM};")
         self.album.setStyleSheet(f"color:{theme.FG_MUTE}; font-size:11px;")
@@ -149,6 +163,11 @@ class InspectorPanel(QWidget):
             label.setStyleSheet(f"color:{theme.FG_DIM};")
 
     def set_track(self, track: Optional[Track]) -> None:
+        """切换要展示的曲目（``None`` 显示空态）。
+
+        传 ``None`` 时只切可见性就返回：空态下继续走后面的字段填充会
+        在已隐藏的控件上写一堆旧数据，下次显示时先闪一下旧内容。
+        """
         self._track = track
         self.empty.setVisible(track is None)
         self.scroll.setVisible(track is not None)
@@ -191,9 +210,15 @@ class InspectorPanel(QWidget):
         )
 
     def refresh(self) -> None:
+        """按当前曲目重绘（编辑标签、匹配结果回来之后调）。"""
         self.set_track(self._track)
 
     def _render_cover(self, track: Track) -> None:
+        """渲染封面：有内嵌图就显示，没有则回到占位。
+
+        ``loadFromData`` 失败时**不清掉**旧样式：损坏的封面数据不该让整个
+        封面区域变成一块无边框的空白（看起来像布局坏了），保持占位更稳。
+        """
         data = track.working.cover
         if data:
             pix = QPixmap()

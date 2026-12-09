@@ -122,7 +122,14 @@ def _dark(
     bad: str = "#ff7a8a",
     purple: str = "#b39dff",
 ) -> Palette:
-    """深色主题：背景笔触可见，面板半透明。"""
+    """深色主题：背景笔触可见，面板靠玻璃层（glass.py）绘制。
+
+    面板色的 alpha 只用于**需要 QSS 兜底的地方**（对话框、独立弹出的面板，
+    它们不在背景层之下，拿不到磨砂底）。主界面里的 card / statCard 由
+    ``glass.GlassMixin`` 自己画，QSS 那边是 transparent，这里的 alpha 不生效。
+    所以这里的 alpha 保持较高（0.82）以保证弹窗里的可读性，不会让主界面
+    的玻璃变浑。
+    """
     return Palette(
         name=name, light=False, base=base,
         panel=_rgba(tint, 0.82), card=_rgba(tint, 0.78), input=_rgba(tint, 0.90),
@@ -138,70 +145,78 @@ def _dark(
 
 
 THEMES: dict[str, Palette] = {
-    # 现代质感调色准则：背景克制的低饱和底色 + 通透玻璃面板（accent 低 alpha 描边），
-    # 强调色降饱和但保留主题个性，fg/fg_dim/fg_mute 三级对比清晰；状态色只做点缀。
+    # 玻璃拟态调色准则
+    # ----------------
+    # 1. **低饱和**：强调色统一降到 HSL 饱和度的 0.78 倍左右。原配色是「星空/
+    #    复古」语境下的高饱和荧光色，在磨砂玻璃上会显得脏且廉价；降饱和后
+    #    玻璃的乳白感才出得来，整体更接近 HIFI 器材的哑光金属 + 玻璃。
+    # 2. **底色克制**：base/tint 保持极暗（明度 3%~12%），让玻璃板与背景拉开
+    #    层次——背景越暗，磨砂提亮越明显。
+    # 3. **三级文字**：fg / fg_dim / fg_mute 对比度分别 ≥7 / ≥4.5 / ≥3（有
+    #    test_ui_flow 逐个主题断言，改色必须同步验证）。
+    # 4. **状态色做成点缀**：ok/warn/bad 只出现在胶囊与数字上，不参与大面积着色。
     "深空": _dark(
-        "深空", "#6ea8e8", base="#070b14", tint="#101a2c",
-        accent_hover="#9cc4f2", cyan="#4ec9be", on_accent="#06101e",
+        "深空", "#7ba9db", base="#070b14", tint="#101a2c",
+        accent_hover="#a5c5e9", cyan="#5abdb4", on_accent="#06101e",
         pattern="stars", fg="#eaf0fa", fg_dim="#9aa7bd", fg_mute="#68758c",
         line="#26344a", line_soft="#192334",
-        ok="#4fcf95", warn="#e8c46a", bad="#ef7a86", purple="#a99ce0",
+        ok="#61bd93", warn="#d6bc7c", bad="#df8a93", purple="#afa6d6",
     ),
     "黑胶": _dark(
-        "黑胶", "#d9a05b", base="#0e0b09", tint="#211a16",
-        accent_hover="#f0c285", cyan="#c98f6a", on_accent="#1a0f07",
+        "黑胶", "#cb9f69", base="#0e0b09", tint="#211a16",
+        accent_hover="#e5c090", cyan="#c09572", on_accent="#1a0f07",
         pattern="vinyl", fg="#f0e8dc", fg_dim="#a89a88", fg_mute="#756757",
         line="#3a2c20", line_soft="#251c15",
-        ok="#8fbf6a", warn="#d9a05b", bad="#d97060", purple="#b99a78",
+        ok="#9ab478", warn="#cb9f69", bad="#c97a6c", purple="#b39b7e",
     ),
     "春": _dark(
-        "春", "#5cc595", base="#0a1411", tint="#142620",
-        accent_hover="#8ee0b5", cyan="#74cfc2", on_accent="#06150f",
+        "春", "#68b994", base="#0a1411", tint="#142620",
+        accent_hover="#96d8b5", cyan="#7dc6bb", on_accent="#06150f",
         pattern="blossom", fg="#e6f4ed", fg_dim="#92b0a2", fg_mute="#637d70",
         line="#244336", line_soft="#172b23",
-        ok="#5cc595", warn="#e8c887", bad="#e07d8c", purple="#e0a2c0",
+        ok="#68b994", warn="#d8bc8b", bad="#d18a95", purple="#cf9fb4",
     ),
     "夏": _dark(
-        "夏", "#f0ae5c", base="#14100a", tint="#272015",
-        accent_hover="#f8ce8a", cyan="#58c8b8", on_accent="#2a1806",
+        "夏", "#e0ac6c", base="#14100a", tint="#272015",
+        accent_hover="#edcb95", cyan="#63bdb0", on_accent="#2a1806",
         pattern="sun", fg="#fdf1e0", fg_dim="#b8a68d", fg_mute="#86735c",
         line="#493821", line_soft="#322719",
-        ok="#7ec78a", warn="#f0ae5c", bad="#ec7a60", purple="#ec9c70",
+        ok="#8ebc96", warn="#e0ac6c", bad="#d98a75", purple="#d9a184",
     ),
     "秋": _dark(
-        "秋", "#d67a45", base="#120e0a", tint="#251c14",
-        accent_hover="#ed9c68", cyan="#c9ac74", on_accent="#1b0d06",
+        "秋", "#c67e55", base="#120e0a", tint="#251c14",
+        accent_hover="#e09f75", cyan="#c0a97d", on_accent="#1b0d06",
         pattern="leaves", fg="#f4e9de", fg_dim="#ad9784", fg_mute="#796556",
         line="#443222", line_soft="#2d211a",
-        ok="#8ab468", warn="#d6a44f", bad="#d66f5f", purple="#c08b6c",
+        ok="#94b177", warn="#c6a05c", bad="#c67d70", purple="#b7947c",
     ),
     "冬": _dark(
-        "冬", "#86c7ec", base="#080e16", tint="#101d2d",
-        accent_hover="#b3dff5", cyan="#c9e9f5", on_accent="#061421",
+        "冬", "#91c4e1", base="#080e16", tint="#101d2d",
+        accent_hover="#baddee", cyan="#c0dbe5", on_accent="#061421",
         pattern="snow", fg="#e9f4fc", fg_dim="#94adbf", fg_mute="#61788a",
         line="#264156", line_soft="#182b3b",
-        ok="#74cdb8", warn="#eacc82", bad="#ec8492", purple="#b2addd",
+        ok="#84c0b0", warn="#d4bd8b", bad="#d595a0", purple="#aba9cc",
     ),
     "海岸": _dark(
-        "海岸", "#3cc4b4", base="#071316", tint="#10262a",
-        accent_hover="#6bdcd0", cyan="#e8c69c", on_accent="#042023",
+        "海岸", "#4bb5a9", base="#071316", tint="#10262a",
+        accent_hover="#76d1c7", cyan="#debfa0", on_accent="#042023",
         pattern="waves", fg="#e4f8f4", fg_dim="#8cb4b0", fg_mute="#5c807c",
         line="#1f4648", line_soft="#122f31",
-        ok="#3cc4b4", warn="#e0bd70", bad="#e87d7d", purple="#86c9f0",
+        ok="#4bb5a9", warn="#cfb27d", bad="#d18b8b", purple="#8dbcd4",
     ),
     "暮光": _dark(
-        "暮光", "#b888e8", base="#0d0a14", tint="#1e1730",
-        accent_hover="#d3aaf2", cyan="#dfa2cf", on_accent="#160a2a",
+        "暮光", "#b893dd", base="#0d0a14", tint="#1e1730",
+        accent_hover="#d2b1eb", cyan="#d6a8c8", on_accent="#160a2a",
         pattern="dusk", fg="#f0e9fb", fg_dim="#a598b8", fg_mute="#746686",
         line="#3a2c4f", line_soft="#271e38",
-        ok="#86ccae", warn="#e8c680", bad="#ec82a0", purple="#b888e8",
+        ok="#8ebcac", warn="#d4bb8b", bad="#d78fa3", purple="#b893dd",
     ),
     "太极": _dark(
-        "太极", "#ededed", base="#070707", tint="#161616",
+        "太极", "#ededed", base="#0a0a0a", tint="#181818",
         accent_hover="#ffffff", cyan="#b8b8b8", on_accent="#0a0a0a",
         pattern="taiji", fg="#f2f2f2", fg_dim="#a6a6a6", fg_mute="#6e6e6e",
         line="#3a3a3a", line_soft="#242424",
-        ok="#9ccf9c", warn="#d9c27a", bad="#d98a8a", purple="#b0a8c0",
+        ok="#a2c7a2", warn="#cfbc8a", bad="#cf9494", purple="#b0aac0",
     ),
     "纸白": Palette(
         name="纸白", light=True, base="#ece5d8",
@@ -233,6 +248,14 @@ CURRENT = "深空"
 
 
 def _status_colors(p: Palette) -> dict[str, tuple[str, str]]:
+    """状态文本 → ``(前景色, 背景色)`` 的映射表。
+
+    背景色用 ``_rgba(同色, 0.14)`` 生成而不是手写色值：状态胶囊的底色
+    必须与文字同源同色相，只调透明度；手写两套色值在换主题时必然漂移。
+
+    键是状态的中文原文：状态文本在 core 层就是中文（视为稳定契约），
+    这里直接当键用，省掉一层枚举映射。
+    """
     return {
         "完成": (p.ok, _rgba(p.ok, 0.14)),
         "失败": (p.bad, _rgba(p.bad, 0.14)),
@@ -248,6 +271,14 @@ def _status_colors(p: Palette) -> dict[str, tuple[str, str]]:
 
 
 def build_qss(p: Palette) -> str:
+    """按调色板生成整份 QSS 文本。
+
+    字体从 ``fonts.ui_css()`` / ``fonts.mono_css()`` 取而不是写死字体名：
+    字体是可配置的（界面字体/数据字体），写死会让设置面板里的字体选项失效。
+
+    整份 QSS 一次性生成并 ``setStyleSheet`` 应用：Qt 对每条规则都要重新
+    匹配选择器，逐控件设样式在几百个控件时会有明显的启动延迟。
+    """
     from . import fonts
 
     ui_font = fonts.ui_css()
@@ -387,16 +418,24 @@ QPushButton#chip:checked {{
 }}
 
 /* ============================== 容器 ============================== */
+/* 玻璃拟态：card / statCard / panelBox 的**背景**不再由 QSS 画。
+   它们继承 ``glass.GlassMixin``，在 paintEvent 里读背景像素 → 糊掉 → 当底板
+   （磨砂 + 边缘高光 + 柔和投影）。QSS 这里必须留 transparent，否则会先铺一层
+   不透明底把玻璃层盖死 —— 这是整个改造里最容易踩的一脚。
+   边框仍由 QSS 给（1px 极淡 accent），作为玻璃的「靠缝」外描边。 */
 QFrame#card {{
-    background: {p.card}; border: 1px solid {_rgba(p.accent, 0.18)}; border-radius: 14px;
+    background: transparent;
+    border: 1px solid {_rgba(p.accent, 0.16)}; border-radius: 14px;
 }}
-QFrame#card:hover {{ border-color: {_rgba(p.accent, 0.48)}; }}
+QFrame#card:hover {{ border-color: {_rgba(p.accent, 0.42)}; }}
 QFrame#statCard {{
-    background: qlineargradient(x1:0, y1:0, x2:1, y2:1,
-        stop:0 {p.card}, stop:1 {_mix(_solid(p.card), p.accent, 0.10)});
+    background: transparent;
     border: 1px solid {_rgba(p.accent, 0.16)}; border-radius: 12px;
 }}
-QFrame#statCard:hover {{ border-color: {_rgba(p.accent, 0.55)}; }}
+QFrame#statCard:hover {{
+    background: transparent;
+    border-color: {_rgba(p.accent, 0.52)};
+}}
 QFrame#brandBar {{
     background: {_rgba(p.base, 0.55)};
     border: none; border-bottom: 1px solid {_rgba(p.accent, 0.28)};
@@ -406,6 +445,26 @@ QFrame#panelBox {{
 }}
 QFrame#hLine {{ background: {p.line_soft}; border: none; }}
 QFrame#vLine {{ background: {p.line_soft}; border: none; }}
+
+/* 八列功能区：极淡圆角底座 + 更淡的小标题。
+   底座几乎不可见（透明度 0.02）—— 它的作用是「分组」而非「装饰」，
+   一旦画出明显边框，八块底板会抢走按钮的注意力，反而更乱。 */
+QFrame#actionColumn {{
+    background: {_rgba(p.fg, 0.020)};
+    border: 1px solid {_rgba(p.line_soft, 0.55)};
+    border-radius: 10px;
+}}
+QLabel#actionColTitle {{
+    color: {p.fg_mute}; font-size: 10px; font-weight: 600;
+    letter-spacing: 0.4px; padding: 0 2px 0 2px;
+}}
+/* 列内按钮收紧 padding：纵向 7px→2px，横向 15px→8px。
+   纵向：每列 2 个按钮 × 10 px 富余 = 20 px，放在一列里就是白丢表格行。
+   横向：八列并列，每列 2 个按钮、每个省 14 px ≈ 112 px，
+   正好把俄语界面从 1144 px 压回 1012 px 的可用宽度内。 */
+QFrame#actionColumn QPushButton {{
+    padding: 2px 8px; min-height: 21px; border-radius: 8px;
+}}
 
 /* 均衡器频段小卡：圆角 8 px + 极淡底，hover 时 accent 提亮 */
 QFrame#eqBandCell {{
@@ -439,25 +498,30 @@ QPushButton#smallGhost:hover {{
 }}
 
 /* ============================== 表格 ============================== */
+/* 表格是界面里面积最大的一块，玻璃质感全靠 QSS 做（不能塞进 paintEvent：
+   QTableView 的内容画在 viewport 上，自己画底会被 viewport 盖掉）。
+   手法：极低不透明度的实色底 + 一圈更亮的描边 + 交替行用更透的色，
+   让下面的背景笔触仍能若隐若现，形成「雾面玻璃」而不是「实心色块」。 */
 QTableView, QTableWidget {{
-    background: {p.table}; alternate-background-color: {_rgba(p.base, 0.55)};
-    border: 1px solid {_rgba(p.line_soft, 0.90)}; border-radius: 12px;
-    selection-background-color: {_mix(_solid(p.table), p.accent, 0.24)}; selection-color: {p.fg};
+    background: {_rgba(_solid(p.table), 0.62)};
+    alternate-background-color: {_rgba(_solid(p.table), 0.34)};
+    border: 1px solid {_rgba(p.fg, 0.10)}; border-radius: 12px;
+    selection-background-color: {_mix(_solid(p.table), p.accent, 0.30)}; selection-color: {p.fg};
     outline: none; gridline-color: transparent;
 }}
 QTableView::item {{ padding: 2px 8px; border: none; }}
-QTableView::item:selected {{ background: {_mix(_solid(p.table), p.accent, 0.24)}; color: {p.fg}; }}
-QTableView::item:hover {{ background: {_mix(_solid(p.table), p.accent, 0.09)}; }}
-QTableView::item:selected:hover {{ background: {_mix(_solid(p.table), p.accent, 0.32)}; }}
+QTableView::item:selected {{ background: {_mix(_solid(p.table), p.accent, 0.30)}; color: {p.fg}; }}
+QTableView::item:hover {{ background: {_mix(_solid(p.table), p.accent, 0.10)}; }}
+QTableView::item:selected:hover {{ background: {_mix(_solid(p.table), p.accent, 0.38)}; }}
 
 QHeaderView {{ background: transparent; }}
 QHeaderView::section {{
-    background: {_rgba(p.base, 0.55)}; color: {p.fg_dim}; border: none;
-    border-bottom: 1px solid {_rgba(p.accent, 0.25)};
+    background: {_rgba(_solid(p.table), 0.50)}; color: {p.fg_dim}; border: none;
+    border-bottom: 1px solid {_rgba(p.accent, 0.22)};
     padding: 9px 8px; font-size: 11px; font-weight: 600;
 }}
 QHeaderView::section:hover {{ color: {p.fg}; background: {_rgba(p.accent, 0.10)}; }}
-QTableCornerButton::section {{ background: {_rgba(p.base, 0.60)}; border: none; }}
+QTableCornerButton::section {{ background: {_rgba(_solid(p.table), 0.50)}; border: none; }}
 
 /* ============================== 输入 ============================== */
 QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox, QPlainTextEdit, QTextEdit {{
@@ -655,6 +719,11 @@ QTabBar::tab:selected {{
 
 
 def is_light(name: str) -> bool:
+    """主题是否为浅色（用于原生标题栏、图标反色等判断）。
+
+    未知主题名返回 ``False``（按深色处理）：程序默认主题是深色，
+    拿不到调色板时按深色处理与默认体验一致，不会出现白底白字的瞬间。
+    """
     palette = THEMES.get(name)
     return bool(palette and palette.light)
 

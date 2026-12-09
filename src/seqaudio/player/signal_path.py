@@ -163,6 +163,14 @@ class SignalStage:
     status: StageStatus = StageStatus.PASSTHROUGH
 
     def __post_init__(self) -> None:
+        """补齐 label、把 status 规整成枚举、并对 detail 做违禁词改写。
+
+        ``status`` 允许传字符串：信号路径的数据可能来自 JSON（探测缓存、诊断快照），
+        反序列化后是字符串，这里统一转一次枚举，否则下游 ``status.value`` 会炸。
+
+        ``assert_wording`` 是合规硬约束：信号路径的文案里不允许出现「比特完美」
+        「无损传输」这类可被解读为音质承诺的说法，违规表述在这里被统一改写。
+        """
         if not self.label:
             self.label = STAGE_LABELS.get(self.key, self.key)
         if not isinstance(self.status, StageStatus):
@@ -174,9 +182,20 @@ class SignalStage:
 
     @property
     def i18n_key(self) -> str:
+        """这一级在翻译表里的键（未登记的级回落到 ``sig_stage_<key>``）。
+
+        回落规则写在这里而不是在各语言表里补齐：新增一级时忘了加翻译，
+        界面会显示键名而不是崩溃，且一眼能看出漏了什么。
+        """
         return STAGE_I18N_KEYS.get(self.key, f"sig_stage_{self.key}")
 
     def to_dict(self) -> dict[str, Any]:
+        """序列化成可 JSON 化的字典（含 ``i18n_key`` 供界面二次翻译）。
+
+        同时给 ``label``（当前语言已翻译的文本）和 ``i18n_key``：诊断快照存的是
+        键，界面渲染时按当前语言再翻一次；直接存译文的话，用户切语言后
+        旧快照里的文字不会跟着变。
+        """
         return {
             "key": self.key,
             "label": self.label,
@@ -201,6 +220,14 @@ class Counters:
     probe_mismatch: int = 0
 
     def to_dict(self) -> dict[str, Any]:
+        """计数器快照（数值型，界面直接绑定）。
+
+        ``gain_db`` 与 ``last_gap_ms`` 保留两位小数：浮点原值会出现
+        ``-0.0000000001`` 这种显示，用户读不出有用信息。
+
+        所有字段都套 ``int(...)`` / ``float(...)``：这些计数器在回调线程里自增，
+        读的瞬间可能拿到 numpy 标量，不转成原生类型会让 JSON 序列化失败。
+        """
         return {
             "underruns": int(self.underruns),
             "dropped_frames": int(self.dropped_frames),
@@ -224,6 +251,12 @@ class SignalPath:
         stages: Optional[Sequence[SignalStage]] = None,
         counters: Optional[Counters] = None,
     ) -> None:
+        """构造信号路径（默认 9 级描述）。
+
+        ``counters or Counters()`` 而不是默认参数直接写 ``Counters()``：
+        dataclass 实例作为默认参数会被所有调用方共享，一处的欠载计数会
+        「传染」到所有路径。
+        """
         self.stages: list[SignalStage] = list(stages or [])
         self.counters: Counters = counters or Counters()
         self._context: dict[str, Any] = {}
@@ -511,6 +544,11 @@ class SignalPath:
     # ------------------------------------------------------------ 运行期修正
 
     def stage(self, key: str) -> Optional[SignalStage]:
+        """按 key 取某一级；不存在时返回 ``None``。
+
+        线性扫 9 个元素比起建索引更快也更简单，这个函数在每帧刷新里都会被调，
+        但 9 次字符串比较的开销完全可以忽略。
+        """
         for item in self.stages:
             if item.key == key:
                 return item
@@ -632,6 +670,12 @@ class SignalPath:
         return [stage.to_dict() for stage in self.stages]
 
     def to_dict(self) -> dict[str, Any]:
+        """完整快照：9 级 + 计数器 + 摘要 + 是否可声称无软件改动。
+
+        ``no_software_change`` 是给「关于/诊断」页用的合规字段：只有在整数通路、
+        音量旁路、无 DSP、无重采样同时成立时才为真，界面上据此决定是否显示
+        「输出未经软件修改」这类表述（见 ``is_bitperfect_claimable``）。
+        """
         return {
             "stages": self.snapshot(),
             "counters": self.counters.to_dict(),
@@ -640,6 +684,10 @@ class SignalPath:
         }
 
     def __repr__(self) -> str:  # pragma: no cover - 日志/调试
+        """调试用单行表示（只打摘要，不打 9 级明细）。
+
+        明细会让日志一行变成几十行，出问题时反而更难扫。
+        """
         return f"<SignalPath {self.summary()}>"
 
 

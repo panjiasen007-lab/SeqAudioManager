@@ -40,6 +40,11 @@ PLAYING_ROLE = Qt.UserRole + 1
 
 
 def _mono_font(pixel_size: int = 12) -> QFont:
+    """等宽字体（规格/时长/位深这类数字列用，避免字符宽度跳动）。
+
+    ``setFamilies`` 给一串回退：Cascadia Mono 只在 Win10 1809+ 自带，
+    缺了要能落到 Consolas 而不是让 Qt 随便挑一个衬线字体（数字会看起来歪）。
+    """
     font = QFont("Cascadia Mono")
     font.setStyleHint(QFont.Monospace)
     font.setFamilies(["Cascadia Mono", "Consolas", "Courier New"])
@@ -49,6 +54,14 @@ def _mono_font(pixel_size: int = 12) -> QFont:
 
 class TrackDelegate(QStyledItemDelegate):
     def paint(self, painter: QPainter, option: QStyleOptionViewItem, index) -> None:
+        """绘制一个单元格：先让样式画背景，再自绘内容。
+
+        ``opt.text = ""`` 是关键一步：``drawControl`` 会连同文字一起画，
+        不清空的话自绘文字下面会压着一层样式文字（看起来像重影）。
+
+        背景（交替行色 / 选中 / 悬停）必须交给 ``drawControl`` 而不是自己填色：
+        这些状态的配色来自 QSS，自己填的话换主题后表格背景不会跟着变。
+        """
         opt = QStyleOptionViewItem(option)
         self.initStyleOption(opt, index)
         text = opt.text
@@ -115,6 +128,16 @@ class TrackDelegate(QStyledItemDelegate):
     def _paint_status_pill(
         self, painter: QPainter, rect, text: str, playing: bool = False
     ) -> None:
+        """画状态胶囊（圆角小标签，底色由状态色低透明度铺成）。
+
+        ``opt.text = ""`` 之前的 ``drawControl`` 只画背景，文字由这里自己画：
+        QSS 无法给单元格文字加"胶囊底"，只能自绘。
+
+        胶囊宽度夹到 ``rect.width() - 4``：状态文字偶尔会变长（本地化后德语尤其长），
+        不夹会画出单元格边界、压到相邻列。
+
+        播放行左移 24px 让出 ▶ 图标的位置：不挪的话播放指示与状态胶囊重叠。
+        """
         if not text:
             return
         fg_hex, bg_css = theme.STATUS_COLORS.get(text, (theme.FG_DIM, "rgba(139,149,168,0.12)"))
@@ -155,6 +178,16 @@ class TrackDelegate(QStyledItemDelegate):
         selected: bool,
         playing: bool = False,
     ) -> None:
+        """按列语义画单元格文字（等宽列、置信度配色、判定配色、省略号）。
+
+        判定列先取色再翻译文本：``VERDICT_COLORS`` 的键是判定结论的中文原文，
+        翻译后的文本再也查不到颜色 —— 顺序反了会导致判定列全变成灰色。
+
+        ``elidedText`` 用 ``ElideRight``：路径与歌名都是「前半段有辨识度」，
+        从右边截断比从中间截断更容易看出是哪首。
+
+        加粗只给歌名列：整行加粗等于没有重点。
+        """
         if not text:
             return
 
@@ -211,6 +244,11 @@ class TrackDelegate(QStyledItemDelegate):
 
     @staticmethod
     def _confidence_color(text: str) -> QColor:
+        """置信度文字 → 颜色（绿 / 黄 / 红三档）。
+
+        阈值 0.8 与 0.62 分别对应「可直接采纳」与 pipeline 的默认匹配阈值：
+        两者必须同源，否则会出现「显示红色但已经被自动写入了」的矛盾。
+        """
         try:
             value = float(text.rstrip("%")) / 100
         except ValueError:
@@ -222,6 +260,11 @@ class TrackDelegate(QStyledItemDelegate):
         return QColor(theme.BAD)
 
     def sizeHint(self, option: QStyleOptionViewItem, index):  # noqa: N802
+        """行高下限 32px（触控与高 DPI 下 24px 会显得挤）。
+
+        ``max`` 而不是硬写 32：用户把字号调到 125% 时，基类算出的高度会超过 32，
+        硬写会把文字截掉一半。
+        """
         size = super().sizeHint(option, index)
         size.setHeight(max(size.height(), 32))
         return size

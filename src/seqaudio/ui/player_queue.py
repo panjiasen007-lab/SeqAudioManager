@@ -52,6 +52,11 @@ class QueueListModel(QAbstractListModel):
     """队列的只读列表模型（每行一个 ``QueueItem`` 字典）。"""
 
     def __init__(self, items: Optional[list[dict[str, Any]]] = None, parent=None):
+        """建只读列表模型；``_current`` 用 ``-1`` 表示「没有当前项」。
+
+        ``-1`` 而不是 ``None``：这个值要直接跟 ``row`` 做比较与 ``0 <= x < n`` 判断，
+        整数比 Optional 少一层判空。
+        """
         super().__init__(parent)
         self._items: list[dict[str, Any]] = list(items or [])
         self._current = -1
@@ -59,9 +64,20 @@ class QueueListModel(QAbstractListModel):
     # ---- Qt 接口 ----
 
     def rowCount(self, parent: QModelIndex = QModelIndex()) -> int:  # noqa: B008
+        """行数；有父索引时返回 0（纯列表，无层级）。"""
         return 0 if parent.isValid() else len(self._items)
 
     def data(self, index: QModelIndex, role: int = Qt.DisplayRole):
+        """按角色取单元格数据。
+
+        四类角色：
+
+        * ``DisplayRole``：交给 ``_row_text`` 拼「标记 + 序号 + 曲名 + 歌手 + 时长」；
+        * ``ToolTipRole``：给完整路径与技术规格；
+        * ``FontRole``：当前行加粗；
+        * ``ForegroundRole``：不可用项转灰、当前行用强调色 —— 这是用户判断
+          「哪首在播」「哪首已被删」的唯一视觉线索，漏了就得靠读文字。
+        """
         if not index.isValid() or not (0 <= index.row() < len(self._items)):
             return None
         row = index.row()
@@ -85,6 +101,12 @@ class QueueListModel(QAbstractListModel):
     # ---- 数据操作 ----
 
     def set_items(self, items: Optional[list[dict[str, Any]]]) -> None:
+        """整表替换（深拷贝每行字典，防止外部改到模型内部）。
+
+        ``isinstance(entry, dict)`` 过滤非法项：队列快照来自引擎，跨线程传输中
+        可能出现半成品；跳过它们比让一次渲染崩掉好。
+        ``_current`` 越界时置 -1：删项后当前行可能已不存在。
+        """
         self.beginResetModel()
         self._items = [dict(entry) for entry in (items or []) if isinstance(entry, dict)]
         if self._current >= len(self._items):
@@ -105,17 +127,30 @@ class QueueListModel(QAbstractListModel):
                 self.dataChanged.emit(self.index(changed, 0), self.index(changed, 0))
 
     def current(self) -> int:
+        """当前高亮行号；``-1`` 表示没有。"""
         return self._current
 
     def item_at(self, row: int) -> Optional[dict[str, Any]]:
+        """按行取队列项的**拷贝**；越界返回 ``None``。
+
+        返回拷贝而不是引用：调用方（右键菜单、详情面板）可能随手改字段，
+        改到模型内部会让界面显示与引擎状态脱节。
+        """
         if 0 <= int(row) < len(self._items):
             return dict(self._items[int(row)])
         return None
 
     def items(self) -> list[dict[str, Any]]:
+        """返回全部队列项的拷贝（深拷贝每行）。"""
         return [dict(entry) for entry in self._items]
 
     def total_seconds(self) -> float:
+        """队列总时长（秒）。
+
+        ``duration`` 与 ``duration_ms`` 两个来源都要兼容：前者来自标签，后者来自
+        解码探测，不同曲目填的字段不一样。``max(0.0, ...)`` 防负数时长把总数
+        算成负的。
+        """
         total = 0.0
         for item in self._items:
             duration = float(item.get("duration") or 0.0)
@@ -127,6 +162,15 @@ class QueueListModel(QAbstractListModel):
     # ---- 内部 ----
 
     def _row_text(self, row: int, item: dict[str, Any]) -> str:
+        """拼一行显示文本：``▶ 01  曲名  歌手  4:32  · #3``。
+
+        细节：
+
+        * 标记用 ``▶``/空格而不是背景色 —— 列表不加交替色，靠文本标记更省事；
+        * 没有标题时退化到文件名（去目录去扩展名）—— 未整理的文件占多数；
+        * CUE 分轨在末尾补 ``· #N``，否则同一专辑的十几行看起来完全一样；
+        * 不可用的项在末尾补 ``[不可用]``，比只转灰更明确。
+        """
         mark = CURRENT_MARK if row == self._current else IDLE_MARK
         title = str(item.get("title") or "").strip()
         if not title:
@@ -150,6 +194,11 @@ class QueueListModel(QAbstractListModel):
         return text
 
     def _row_tooltip(self, row: int, item: dict[str, Any]) -> str:
+        """拼完整悬浮提示：序号、路径、专辑、技术规格。
+
+        按需追加而非固定模板：队列项在扫描早期只有路径，采样率/位深/格式都是
+        后补的，硬拼会出现一排空行。
+        """
         lines = [
             i18n.tr_format("序号：{index}", index=row + 1),
             i18n.tr_format("路径：{path}", path=item.get("path") or ""),
@@ -207,6 +256,15 @@ class PlayerQueuePanel(QWidget):
     locateRequested = Signal(int)
 
     def __init__(self, parent: Optional[QWidget] = None):
+        """搭队列面板：标题 + 只读列表 + 空态提示 + 底部统计与清空按钮。
+
+        ``setUniformItemSizes(False)``：行高随字体与 DPI 变，固定行高会让高 DPI
+        下文字被裁。``setAlternatingRowColors(False)``：面板已用背景色分层，
+        再叠交替色会花。
+
+        空态文案与统计都做成独立控件而不是在列表里画：列表控件只负责渲染数据，
+        把「空」这件事交给列表会让双击/右键处理多出无数个边界分支。
+        """
         super().__init__(parent)
         self.setObjectName("playerQueue")
 
@@ -270,20 +328,41 @@ class PlayerQueuePanel(QWidget):
             )
 
     def count(self) -> int:
+        """队列长度（行数）。
+
+        用 ``rowCount()`` 而不是 ``len(model.items())``：后者要构造一份完整
+        拷贝，在几千首的队列里每次刷新都拷一遍纯属浪费，而调用方只需要个数。
+        """
         return self.model.rowCount()
 
     def items(self) -> list[dict[str, Any]]:
+        """当前队列项的拷贝列表（写会话、去重判断用）。
+
+        返回拷贝而非内部列表：调用方常对它做排序或删除，直接交出内部列表
+        会让 UI 在毫无察觉的情况下被改，且下次刷新时被悄悄覆盖。
+        """
         return self.model.items()
 
     def total_seconds(self) -> float:
+        """队列总时长（秒，累加各项自身时长）。
+
+        分轨条目用该轨时长而不是整轨时长：QueueItem 在入队时已把时长
+        折算成「这一轨的」，这里只做纯累加，不再判断来源。
+        """
         return self.model.total_seconds()
 
     def current_index(self) -> int:
+        """当前播放行号；``-1`` 表示没有。"""
         return self.model.current()
 
     # ------------------------------------------------------------ 内部
 
     def _refresh_summary(self) -> None:
+        """刷新底部统计「N 首 / 总时长」，并同步空态与清空按钮的可用性。
+
+        三者一处更新：它们都取决于「队列是否为空」，分散在多处更新必然出现
+        「统计显示 0 首但列表还有内容」这类不一致。
+        """
         count = self.model.rowCount()
         text = i18n.tr_format(
             "{count} 首 / {total}",
@@ -295,10 +374,20 @@ class PlayerQueuePanel(QWidget):
         self.btn_clear.setEnabled(count > 0)
 
     def _on_double_clicked(self, index: QModelIndex) -> None:
+        """双击行：发出跳播请求（真正的播放由主窗口转给桥接）。
+
+        只发信号不直接调引擎：面板不该知道引擎的存在 —— 这是 ui 层内部的
+        单向数据流约定，也让「跳播前要不要确认」这类策略留在主窗口。
+        """
         if index.isValid():
             self.trackActivated.emit(int(index.row()))
 
     def _show_context_menu(self, pos) -> None:
+        """右键菜单：播放 / 下一首播放 / 移除 / 在列表中定位。
+
+        ``indexAt(pos)`` 无效时直接返回（点在空白处不弹菜单）：在空白处弹出的
+        菜单里所有项都无意义，点「移除」还会误删。
+        """
         index = self.list_view.indexAt(pos)
         if not index.isValid():
             return

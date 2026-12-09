@@ -90,6 +90,13 @@ class _VolumeSlider(QSlider):
     doubleClicked = Signal()
 
     def mouseDoubleClickEvent(self, event) -> None:  # noqa: N802
+        """吞掉双击并改成「归零」。
+
+        ``QSlider`` 没有双击信号，默认行为是把 handle 跳到点击位置 —— 对音量来说
+        这是「手一抖就静音」，而在 0 dB 即旁路的本项目里，双击归零反而正好符合
+        用户直觉（恢复未处理的原声）。
+        右击等其它按键交给父类，避免吃掉上下文菜单。
+        """
         if event.button() == Qt.LeftButton:
             self.doubleClicked.emit()
             event.accept()
@@ -107,6 +114,15 @@ class _ProgressSlider(QSlider):
     jumpRequested = Signal(int)
 
     def mousePressEvent(self, event) -> None:  # noqa: N802
+        """点击进度条任意位置直接跳到该处。
+
+        为什么不能用默认行为：``QSlider`` 点击只让 handle 移动一「页」，对进度条
+        来说等于「点了没反应」，用户想听哪就点哪的预期完全落空。
+
+        换算必须用 ``subControlRect`` 取 groove 与 handle 的真实几何再扣掉半个
+        handle 宽度 —— 直接按 ``value = x / width * maximum`` 会让点击位置与落点
+        有半个 handle 的偏差，越靠近两端越明显。
+        """
         if event.button() == Qt.LeftButton and self.maximum() > self.minimum():
             from PySide6.QtWidgets import QStyle, QStyleOptionSlider
 
@@ -162,6 +178,14 @@ class PlayerBar(QFrame):
     eqRequested = Signal()
 
     def __init__(self, parent: Optional[QWidget] = None):
+        """建播放条：固定高度、初始化全部显示状态，然后构建子控件并刷一遍。
+
+        按钮尺寸按字体 ``height() * 1.5`` 推导而不是写死像素：界面字体可随主题
+        与 DPI 变，写死会在高 DPI 下变成一排小点。
+
+        ``self._dragging`` 是进度条的关键状态：拖动期间禁止用引擎位置覆盖滑杆，
+        否则手指按住时滑杆会被每秒十次的位置轮询拽回去，表现为「拖不动」。
+        """
         super().__init__(parent)
         self.setObjectName("playerBar")
         self.setFixedHeight(BAR_HEIGHT)
@@ -193,6 +217,12 @@ class PlayerBar(QFrame):
     # ------------------------------------------------------------ 构建
 
     def _build(self) -> None:
+        """搭出播放条的完整骨架（从左到右）：封面 → 曲名/歌手 → 控制按钮 → 
+        进度 → 音量 → 模式/信号/EQ。
+
+        控件创建与布局集中在 `_build`，状态刷新集中在 `_refresh_*` —— 这条分工让
+        「改布局不动逻辑、改逻辑不动布局」，也便于自适应测试定位单个控件。
+        """
         outer = QHBoxLayout(self)
         outer.setContentsMargins(14, 4, 14, 4)
         outer.setSpacing(10)
@@ -558,30 +588,49 @@ class PlayerBar(QFrame):
     # ------------------------------------------------------------ 状态查询
 
     def is_collapsed(self) -> bool:
+        """是否处于折叠态（32 px，只剩播放键与曲名）。
+
+        界面上已经没有折叠按钮了，这个能力只由自适应布局与旧配置文件调用。
+        """
         return self._collapsed
 
     def current_mode(self) -> str:
+        """当前播放模式的字符串键（``sequential`` / ``shuffle`` …）。"""
         return self._mode
 
     def volume_db(self) -> float:
-        """当前音量（dB）。"""
+        """当前音量（dB）。
+
+        注意它可能是「旁路模式下的记录值」：此时引擎并不应用这个增益，
+        界面靠 ``_volume_mode`` 而非这个数字来判断是否显示「旁路」。
+        """
         return self._volume_db
 
     def current_state(self) -> str:
+        """当前播放状态字符串（``IDLE`` / ``PLAYING`` …），由 ``set_state`` 写入。"""
         return self._state
 
     def total_ms(self) -> int:
+        """当前曲目总时长（毫秒）。"""
         return self._total_ms
 
     # ------------------------------------------------------------ 内部槽
 
     def _on_play_clicked(self) -> None:
+        """播放键：正在播/正在起播时发暂停，其余情况发播放。
+
+        ``LOADING`` 也算「正在播」：起播过程中再点一次应当取消，而不是排队
+        第二个播放请求 —— 那是用户最常见的双击误触。
+        用本轮缓存的 ``_state`` 而不是去问引擎：按钮回调发生在 GUI 线程，
+        引擎状态在这一帧可能已经变了，读缓存能保证「看到什么就响应什么」。
+        """
         if self._state in ("PLAYING", "LOADING"):
             self.pauseRequested.emit()
         else:
             self.playRequested.emit()
 
     def _on_slider_pressed(self) -> None:
+        """按下进度条：进入拖动态，此后不再让引擎位置覆盖滑杆。"""
         self._dragging = True
 
     def _on_progress_jump(self, value: int) -> None:
@@ -593,11 +642,20 @@ class PlayerBar(QFrame):
 
     def _on_slider_moved(self, value: int) -> None:
         # 拖动期间只更新文字，不 seek，避免每移动一像素就重开解码器
+        """拖动中：只更新时间文字，**不**发 seek。
+
+        拖动期间每移动一像素就 seek 会不停重开解码器，声音会碎成一片。
+        真正的跳转放在松手时发。
+        """
         self.time_label.setText(
             f"{format_mmss(value)} / {format_mmss(self._total_ms)}"
         )
 
     def _on_slider_released(self) -> None:
+        """松手：退出拖动态并发出一次 seek。
+
+        只在松手时 seek 一次，是「拖动流畅、跳转准确」这两件事的折中。
+        """
         self._dragging = False
         value = int(self.progress.value())
         self.time_label.setText(
@@ -606,6 +664,11 @@ class PlayerBar(QFrame):
         self.seekRequested.emit(value)
 
     def _on_volume_slider(self, value: int) -> None:
+        """音量滑杆变化：把整数刻度换算成 dB 并发信号。
+
+        用 ``VOLUME_SCALE`` 而不是直接当 dB：滑杆是整数，需要足够的刻度数才能
+        做到 0.5 dB 级微调。
+        """
         db = round(float(value) / VOLUME_SCALE, 1)
         self._volume_db = db
         self._refresh_volume_label()
@@ -617,11 +680,17 @@ class PlayerBar(QFrame):
         self.volumeChanged.emit(0.0)
 
     def _on_signal_toggled(self, checked: bool) -> None:
+        """切换信号路径面板的显示，并同步按钮的强调态。
+
+        强调态独立于 QSS 的 ``:checked``：这个按钮不是 checkbox，状态要靠
+        ``set_emphasized`` 手动表达 —— 否则用户看不出面板是从这个按钮开的。
+        """
         self._signal_visible = bool(checked)
         self.btn_signal.set_emphasized(self._signal_visible)
         self.signalPanelToggled.emit(self._signal_visible)
 
     def toggle_collapsed(self) -> None:
+        """在折叠/展开之间切换（并发信号通知主窗口重排布局）。"""
         self.set_collapsed(not self._collapsed, emit=True)
 
     def set_collapsed(self, collapsed: bool, *, emit: bool = False) -> None:
@@ -646,6 +715,14 @@ class PlayerBar(QFrame):
     # ------------------------------------------------------------ 刷新
 
     def _refresh_progress(self) -> None:
+        """按缓存的时长与位置刷新滑杆与时间文字。
+
+        三处保护：
+
+        * ``max(1, total)``：``QSlider`` 的 maximum 不能等于 minimum，否则除零；
+        * 拖动中不覆盖滑杆值，否则手指按住时会被位置轮询拽回去；
+        * 位置钳到 ``[0, total]``，避免浮点误差让 handle 越界。
+        """
         total = max(1, self._total_ms)
         self.progress.setMaximum(total)
         if not self._dragging:
@@ -655,6 +732,11 @@ class PlayerBar(QFrame):
         )
 
     def _refresh_volume_label(self) -> None:
+        """刷新音量读数：旁路模式或接近 0 dB 时显示「旁路」，否则显示带符号 dB。
+
+        0.05 dB 的死区是必要的：滑杆刻度换算回来可能落在 ±0.03，显示成
+        「-0.0 dB」既难看又让人以为音量被动过。
+        """
         if self._volume_mode == "bypass":
             self.volume_label.setText(i18n.tr_text("旁路"))
         elif abs(self._volume_db) < 0.05:
@@ -719,11 +801,21 @@ class PlayerBar(QFrame):
     # ---- 主题切换（主窗口 apply_theme 后调用）----
 
     def apply_theme(self) -> None:
+        """切主题后重新套一遍样式（主窗口在 ``apply_theme`` 末尾调用）。
+
+        只需重套 QSS：所有图形元素都是 QSS 或 QPainter 现画的，没有缓存的
+        位图资源需要重建。
+        """
         self._restyle()
 
     # ---- 事件 ----
 
     def resizeEvent(self, event) -> None:  # noqa: N802
+        """窗口尺寸变化时重算曲名的省略号。
+
+        不重算的话窗口变窄后曲名会直接消失（QLabel 被裁掉），用户看不出
+        「这里本来有字」。
+        """
         super().resizeEvent(event)
         self._elide_text()
 

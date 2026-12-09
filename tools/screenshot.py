@@ -108,6 +108,11 @@ def main() -> int:
     parser.add_argument("--width", type=int, default=1080)
     parser.add_argument("--height", type=int, default=720)
     parser.add_argument("--advance", type=int, default=90, help="截图前推进的动画帧数")
+    parser.add_argument(
+        "--theme",
+        default="",
+        help="要应用的主题名（如「深空」「黑白极简」）；留空则用当前主题",
+    )
     args = parser.parse_args()
 
     from PySide6.QtWidgets import QApplication
@@ -140,6 +145,10 @@ def main() -> int:
         window._append_log(level, message)
 
     window.show()
+    # 主题要在窗口显示之后再应用：apply_theme 会重建 QSS 并让背景层重绘，
+    # 提前调用会被 show() 里的首次抛光覆盖掉。
+    if args.theme:
+        window.apply_theme(args.theme, persist=False, quiet=True)
     # 让星场先跑一会儿：截图要截的是"正在飞行"的状态，不是初始的满屏远处小点
     for _ in range(args.advance):
         app.processEvents()

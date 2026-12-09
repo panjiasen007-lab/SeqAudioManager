@@ -1219,6 +1219,48 @@ class TestFolderCover(unittest.TestCase):
         self.assertIsNotNone(data)
         self.assertEqual(mime, "image/png")
 
+    def test_export_covers_sanitises_dangerous_names(self) -> None:
+        """导出文件名不能穿越目录、不能命中 Windows 设备名。
+
+        实战来源：艺术家/歌名是完全可由第三方标签控制的数据。
+        ``..`` 会拼出父目录；``CON`` / ``NUL`` 这类保留名即便带 ``.jpg``
+        也仍会被 Windows 解释成设备（写进去「成功」但磁盘上没有文件）。
+        """
+        out = self.tmp / "export"
+        made = []
+        for artist, title in (
+            ("..", ".."),            # 纯穿越
+            ("-- .. --", "x"),       # 剥完空白后重新露出 ..
+            ("CON", "Test"),         # 保留设备名
+            ("周杰伦", "稻香"),        # 正常中文必须原样保留
+        ):
+            track = Track(path=self.tmp / "z.flac")
+            track.original.artist = artist
+            track.original.title = title
+            track.original.cover = b"\x89PNG\r\n\x1a\n" + b"0" * 300
+            track.original.cover_mime = "image/png"
+            made.append(track)
+
+        exported, skipped = self.cover.export_covers(made, out)
+        self.assertEqual(skipped, 0)
+        self.assertEqual(exported, 4)
+
+        files = list(out.iterdir())
+        self.assertEqual(len(files), 4)
+        for path in files:
+            # 任何一个都不许跑到目标目录之外
+            self.assertEqual(
+                path.parent.resolve(), out.resolve(),
+                f"{path.name} 落到了目标目录外：{path}",
+            )
+            stem = path.stem.lower()
+            self.assertNotIn(stem, {"con", "prn", "aux", "nul"})
+            self.assertNotIn("..", stem)
+        self.assertTrue(
+            any("稻香" in p.name for p in files),
+            f"正常中文名被过度净化：{[p.name for p in files]}",
+        )
+
     def test_ensure_folder_covers_offline(self) -> None:
         """离线：内存封面直接写、已有封面跳过、无封面则失败，不崩。"""
         from seqaudio.core.model import TrackStatus

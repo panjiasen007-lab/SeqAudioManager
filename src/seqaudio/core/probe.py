@@ -6,7 +6,6 @@
 
 from __future__ import annotations
 
-import os
 import re
 from pathlib import Path
 from typing import Optional
@@ -17,14 +16,13 @@ from .model import (
     AudioInfo,
     CUE_EXT,
     ENCRYPTED_EXTS,
-    LOSSLESS_EXTS,
     SACD_EXTS,
     SUPPORTED_EXTS,
     Tags,
     Track,
     TrackStatus,
 )
-from .tags import _family, open_audio, read_tags
+from .tags import open_audio, read_tags
 from . import cue as cue_mod
 
 #: DSD 采样率 -> 速率名称
@@ -34,10 +32,6 @@ DSD_RATES = {
     11_289_600: "DSD256",
     22_579_200: "DSD512",
 }
-
-
-class ProbeError(Exception):
-    pass
 
 
 def check_extension(path: Path) -> tuple[bool, str]:
@@ -100,6 +94,14 @@ def describe_audio(obj: mutagen.FileType, path: Path) -> AudioInfo:
 
 
 def _format_name(obj: mutagen.FileType, ext: str) -> str:
+    """把扩展名/格式码映射成用户看得懂的格式名（FLAC / MP3 / M4A …）。
+
+    映射表按扩展名而不是 mutagen 的类型名：用户认的是文件名后缀，
+    ``mutagen.flac.FLAC`` 这种类名不该出现在界面上。
+
+    未登记的扩展名回退成大写缩写：宁可显示 ``XYZ`` 也不要显示空串，
+    空串会让格式列看起来像"没读到"而不是"不认识的格式"。
+    """
     names = {
         "flac": "FLAC",
         "mp3": "MP3",
@@ -206,6 +208,11 @@ def _is_lossless(obj: mutagen.FileType, ext: str, path: Path | None = None) -> b
 
 
 def _safe_size(path: Path) -> int:
+    """读文件大小，失败返回 0（不抛）。
+
+    探测阶段文件变动是常态（用户同时在整理目录），一个消失的文件不该
+    让整批扫描中断；0 表示「未知」，在报表里就是空白而不是错误。
+    """
     try:
         return path.stat().st_size
     except OSError:
@@ -213,6 +220,11 @@ def _safe_size(path: Path) -> int:
 
 
 def _safe_int(value) -> Optional[int]:
+    """宽松地把标签值转成整数；``None`` 或不可转时返回 ``None``。
+
+    返回 ``None`` 而不是 0：``track`` / ``disc`` 字段的「没有值」与「值是 0」
+    在语义上完全不同 —— 0 会让排序把无编号曲目排到最前。
+    """
     try:
         return int(value) if value is not None else None
     except (TypeError, ValueError):
@@ -220,6 +232,11 @@ def _safe_int(value) -> Optional[int]:
 
 
 def _safe_float(value) -> Optional[float]:
+    """宽松地把标签值转成浮点；不可转时返回 ``None``。
+
+    标签里的时长/增益可能写成 ``"3:45"`` 这种格式，转不了就应当当作没有，
+    而不是猜一个数字写进显示。
+    """
     try:
         return float(value) if value is not None else None
     except (TypeError, ValueError):
@@ -265,6 +282,14 @@ def find_cue_for(audio_path: Path) -> Optional[Path]:
 
 
 def _codec_is_lossless(codec: str) -> bool:
+    """按 ffmpeg 的 codec 名判断是不是无损编码。
+
+    ``pcm_*`` 要单独排除 mu-law / a-law：它们虽然也是 ``pcm_`` 前缀，
+    但都是有损对数压缩（电话音质），算进无损会让「只看无损」筛出一堆
+    8bit 的录音。
+
+    ``dsd_*`` 一律算无损，与现代播放器与用户直觉一致（见判定模块的口径）。
+    """
     c = codec.lower()
     if c.startswith("pcm_"):
         return c not in ("pcm_mulaw", "pcm_alaw", "pcm_mulaw_planar", "pcm_alaw_planar")
@@ -618,11 +643,6 @@ def scan_folder(
     return tracks
 
 
-def iter_fast_meta(paths: list[Path]) -> list[Track]:
-    """批量读取（供后台线程调用，逐条产出避免长阻塞）。"""
-    return [probe(p) for p in paths]
-
-
 #: 曲目号前缀：``01.`` / ``1、`` / ``03)`` / ``07 -``
 _TRACK_PREFIX = re.compile(r"^(\d{1,4})\s*[\.、\)\]]\s*(.+)$")
 
@@ -673,6 +693,11 @@ _NAME_SEPARATORS = (" - ", " – ", " — ", "－", "—", "–")
 
 
 def _has_cjk(text: str) -> bool:
+    """字符串是否含中日韩统一表意文字。
+
+    用于决定繁简统一、以及「中文名要不要去掉 artist 限定重查」这类分支，
+    不能用 ``isalpha()``（对中文也返回真）。
+    """
     return any("\u4e00" <= ch <= "\u9fff" for ch in text)
 
 

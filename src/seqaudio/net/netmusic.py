@@ -72,6 +72,15 @@ def song_cover_url(client: HttpClient, candidate: MatchCandidate) -> str:
 
 
 def _to_candidate(item: dict[str, Any], rank: int) -> Optional[MatchCandidate]:
+    """把网易云歌曲条目转成 ``MatchCandidate``（字段类型全做防御）。
+
+    ``album`` / ``artists`` 都先判类型再用：这个接口在不同版本里返回过
+    ``None``、``dict``、``list`` 三种形态，直接下标会抛 TypeError
+    把整批检索打断。
+
+    歌手用 ``" / "`` 连接而不是取第一个：合唱曲目只留首位会让标签丢掉另一半
+    信息，而 ``" / "`` 是 MusicBrainz/iTunes 都认的通用分隔约定。
+    """
     name = (item.get("name") or "").strip()
     if not name:
         return None
@@ -126,6 +135,7 @@ def search(
     *,
     limit: int = 8,
 ) -> list[MatchCandidate]:
+    """按「歌名 + 歌手」检索网易云，返回候选列表。"""
     if not title.strip():
         return []
     term = f"{title} {artist}".strip()
@@ -188,6 +198,11 @@ def pick_best(candidates: list[MatchCandidate], duration: float = 0.0,
         return None
     if duration and duration > 0:
         def delta(c: MatchCandidate) -> float:
+            """候选与目标时长的差值（缺时长时给 999 排到最后）。
+
+            999 而不是 0：``sorted`` 升序，0 会让「没有时长信息」的候选排在最前，
+            而它们恰恰是最不可信的一批。
+            """
             return abs(c.duration - duration) if c.duration else 999.0
 
         near = [c for c in usable if delta(c) <= 30.0]

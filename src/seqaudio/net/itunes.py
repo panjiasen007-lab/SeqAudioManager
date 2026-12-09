@@ -32,6 +32,16 @@ def _upgrade_artwork(url: str, size: int = 600) -> str:
 
 
 def _to_candidate(item: dict[str, Any], rank: int) -> Optional[MatchCandidate]:
+    """把 iTunes 的 track 条目转成统一 ``MatchCandidate``。
+
+    ``trackName`` 与 ``artistName`` 缺一即丢弃：iTunes 的搜索会返回播客、
+    有声书，它们的字段命名不同（``collectionName`` / ``artistName`` 为空），
+    不过滤会让元数据被写成播客名。
+
+    ``releaseDate`` 截前四位当年份：它返回的是完整 ISO 时间
+    （``2011-05-06T07:00:00Z``），直接写进 ``date`` 标签会让所有播放器显示
+    一串时间戳。
+    """
     title = (item.get("trackName") or "").strip()
     artist = (item.get("artistName") or "").strip()
     if not title or not artist:
@@ -65,6 +75,14 @@ def search(
     *,
     limit: int = 8,
 ) -> list[MatchCandidate]:
+    """按「歌名 + 歌手」检索 iTunes，返回候选列表。
+
+    不指定 ``country``（默认美国商店）：实测 CN 商店对中文曲目几乎无结果，
+    而 US 商店反而有大量中文条目（含翻唱），作为兜底源更实用。
+
+    ``limit=8`` 与其他源的 6/5 不同：iTunes 对同一首歌会返回大量现场版、
+    Remaster 版，候选池小一点才不至于一屏都是同一首歌的不同版本。
+    """
     if not title.strip():
         return []
     term = f"{title} {artist}".strip()
@@ -86,7 +104,15 @@ def search(
 
 
 def cover(client: HttpClient, url: str, *, max_bytes: int = 5 * 1024 * 1024) -> tuple[Optional[bytes], str]:
-    """下载封面。"""
+    """下载 iTunes 封面图，返回 ``(字节, MIME)``（失败返回空）。
+
+    参数里的 URL 由调用方负责把 ``100x100bb`` 换成 ``600x600bb``：拼该源的
+    图床地址属于协议细节，放在这里会让本函数的签名变成一个「iTunes 专用」
+    的形状，也挡住了以后适配其他图床。
+
+    ``attempts=1`` + 5 秒超时：封面是「有则加分、没有也能用」的装饰项，
+    重试与长超时对整批几百首的处理时间影响很大，收益却接近零。
+    """
     if not url:
         return None, ""
     try:

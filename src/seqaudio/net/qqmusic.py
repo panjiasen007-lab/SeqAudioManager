@@ -37,11 +37,22 @@ MIN_INTERVAL = 0.5
 
 
 def _headers() -> dict[str, str]:
+    """QQ 音乐接口需要的请求头（只要求 Referer）。
+
+    只带 Referer 不带 User-Agent：实测这个接口校验 Referer 域名，
+    UA 随便（缺省 UA 也能过），少一个头就少一处需要跟着网站改的地方。
+    """
     return {"Referer": REFERER}
 
 
 def _to_candidate(item: dict[str, Any], rank: int) -> Optional[MatchCandidate]:
     # new_json=1 返回 title，旧格式返回 songname，两者都兼容
+    """把 QQ 音乐条目转成 ``MatchCandidate``（兼容新旧两种字段名）。
+
+    ``new_json=1`` 的返回用 ``title``，老格式用 ``songname``，还有接口回
+    ``name``，三个都试：这个接口的字段名随客户端版本变过好几次，
+    只认一个会让某次服务端升级后整批匹配全部失败。
+    """
     name = (item.get("title") or item.get("songname") or item.get("name") or "").strip()
     if not name:
         return None
@@ -88,6 +99,7 @@ def search(
     *,
     limit: int = 8,
 ) -> list[MatchCandidate]:
+    """按「歌名 + 歌手」检索 QQ 音乐，返回候选列表。"""
     if not title.strip():
         return []
     term = f"{title} {artist}".strip()

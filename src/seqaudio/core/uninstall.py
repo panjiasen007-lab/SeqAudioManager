@@ -19,7 +19,6 @@ import base64
 import logging
 import os
 import subprocess
-import tempfile
 from pathlib import Path
 from typing import Optional
 
@@ -32,6 +31,14 @@ APP_EXE_NAME = "音序管家.exe"
 
 
 def install_dir_from_registry() -> Optional[Path]:
+    """从注册表读安装目录（卸载信息里的 InstallLocation）。
+
+    只查 ``HKCU``：本程序按用户安装，机器级键里通常没有条目；
+    查 HKLM 需要管理员权限，在标准用户下会抛 ``PermissionError``。
+
+    任何 ``OSError``（键不存在、无权限、值缺失）一律返回 ``None``：
+    这个函数用于「帮助用户找到安装位置」，找不到就退化成让用户自己选。
+    """
     try:
         import winreg
 
@@ -65,6 +72,11 @@ def desktop_shortcut() -> Path:
 
 
 def start_menu_shortcut() -> Path:
+    """开始菜单快捷方式的预期路径。
+
+    ``APPDATA`` 取不到时返回相对路径（不是 ``None``）：调用方只用它做
+    「是否存在」判断与提示文案，给一个不可能存在的路径等价于「没有」。
+    """
     base = os.environ.get("APPDATA", "")
     return Path(base) / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "音序管家.lnk"
 

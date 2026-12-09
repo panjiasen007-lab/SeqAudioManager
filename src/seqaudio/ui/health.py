@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from pathlib import Path
-
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
@@ -30,6 +28,14 @@ from . import i18n, theme
 
 class HealthDialog(QDialog):
     def __init__(self, tracks: list[Track], parent=None):
+        """曲库体检对话框：汇总卡 + 重复文件表 + 问题清单表 + 导出。
+
+        构造末尾直接 ``refresh()`` 而不等用户点按钮：打开这个窗口的人目的就是
+        「看结果」，多一次点击没有任何意义。
+
+        ``setMinimumSize(820, 560)``：两张表都有 5 列且最后一列是完整路径，
+        再窄就只能看到一串省略号。
+        """
         super().__init__(parent)
         self.tracks = list(tracks)
         self.report: HealthReport | None = None
@@ -80,6 +86,14 @@ class HealthDialog(QDialog):
 
     @staticmethod
     def _make_table(headers: list[str]) -> QTableWidget:
+        """按统一规格造一张只读结果表。
+
+        ``setStretchLastSection(True)``：两张表的最后一列都是「说明/路径」这种
+        长度不定且最需要看的字段，让它吃掉剩余宽度比留白更合理。
+
+        ``NoEditTriggers`` + ``SelectRows``：这是报表而不是编辑器，
+        但整行选中要保留 —— 用户需要复制路径去手动处理。
+        """
         table = QTableWidget(0, len(headers))
         table.setHorizontalHeaderLabels(headers)
         table.verticalHeader().setVisible(False)
@@ -92,6 +106,12 @@ class HealthDialog(QDialog):
         return table
 
     def refresh(self) -> None:
+        """重新跑一遍体检并填表。
+
+        ``setOverrideCursor(WaitCursor)`` 包在 ``try/finally`` 里：
+        ``analyze_library`` 要读文件哈希，几千首时会有可感知的停顿，
+        没有等待光标用户会连点几次「重新扫描」。
+        """
         QApplication.setOverrideCursor(Qt.WaitCursor)
         try:
             self.report = analyze_library(self.tracks)
@@ -102,6 +122,14 @@ class HealthDialog(QDialog):
         self._fill_issues()
 
     def _fill_summary(self) -> None:
+        """重建顶部汇总卡（先清空再按统计项铺）。
+
+        ``deleteLater`` 而不是 ``setParent(None)``：旧卡片还挂在布局里时直接
+        丢引用会留下悬空 widget，``deleteLater`` 交给事件循环安全回收。
+
+        按 ``index // 5`` / ``index % 5`` 排成五列网格：统计项有十来个，
+        单行排列会挤出窗口宽度。
+        """
         while self.summary_layout.count():
             item = self.summary_layout.takeAt(0)
             widget = item.widget()
@@ -141,6 +169,14 @@ class HealthDialog(QDialog):
             self.summary_layout.addWidget(card, index // 5, index % 5)
 
     def _fill_duplicates(self) -> None:
+        """填「重复文件」表，用颜色区分完全重复与疑似重复。
+
+        「完全相同」（哈希一致）标红、「疑似同一首歌」标黄：前者可以放心删，
+        后者需要人工听一遍，两者的处理决心完全不同，不能一视同仁。
+
+        ``wasted_bytes`` 为 0 时显示 ``—``：疑似重复组不产生"多余体积"这个量，
+        显示 0 会让人误以为「有重复但不占空间」。
+        """
         report = self.report
         groups = report.duplicates if report else []
         self.dup_table.setRowCount(len(groups))
@@ -170,6 +206,11 @@ class HealthDialog(QDialog):
         self.dup_table.horizontalHeader().setStretchLastSection(True)
 
     def _fill_issues(self) -> None:
+        """填「问题清单」表（每行一首曲目的一个问题）。
+
+        说明列超宽时截到 420px：这一列的内容可以很长（多个 reasons 拼接），
+        不夹一下会把整张表撑到需要横向滚动，其他列全看不见。
+        """
         report = self.report
         issues = report.issues if report else []
         self.issue_table.setRowCount(len(issues))
@@ -191,6 +232,7 @@ class HealthDialog(QDialog):
             self.issue_table.setColumnWidth(3, 420)
 
     def _export(self) -> None:
+        """导出体检报告为 CSV（用户选路径，失败弹提示）。"""
         if self.report is None:
             return
         target, _ = QFileDialog.getSaveFileName(

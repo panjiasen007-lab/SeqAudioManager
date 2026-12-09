@@ -60,6 +60,12 @@ class BatchStats:
 
     @property
     def elapsed(self) -> float:
+        """从开始到现在的秒数（不是「总耗时」）。
+
+        它同时被当成「已用时间」和「总耗时」用：批处理进行中界面拿它算进度条的ETA，结束时 ``run`` 在 ``RunSummary.of(elapsed=self.stats.elapsed)`` 里取最后一次值 —— 因为 ``run`` 返回前不会再跑长任务，那一刻的 elapsed 就等于总耗时。
+
+        用 ``time.time()`` 而不是 ``time.monotonic()``：``started_at`` 直接进了``BatchStats`` 的数据类字段，可能在日志里被打印出来给人看，墙钟时间更有意义；单次批处理跨系统时钟跳变的概率可忽略。
+        """
         return time.time() - self.started_at
 
 
@@ -73,6 +79,16 @@ class Processor:
         on_event: Optional[EventCallback] = None,
         client: Optional[HttpClient] = None,
     ):
+        """建处理器（此时**不**创建 HTTP 客户端）。
+
+        ``on_event`` / ``client`` 都是注入口：
+
+        * ``on_event`` 缺省成空 lambda，调用处不必每次都判 ``None``；
+        * ``client`` 传进来就复用（测试塞假客户端，整条链路不碰网络），不传则留到 ``client`` property 里按设置惰性创建 —— 见那里的说明。
+
+        ``cancel_event`` 是 ``threading.Event``：处理跑在工作线程，取消只能靠「置标志 + 每首检查」，不能直接杀线程。
+        ``stats`` 每次 ``run`` 会重新赋值，这里给个空的是为了让「构造完但还没开始跑」时读 ``stats`` 不炸。
+        """
         self.settings = settings
         self.on_event = on_event or (lambda kind, payload: None)
         self.cancel_event = threading.Event()
@@ -83,6 +99,13 @@ class Processor:
 
     @property
     def client(self) -> HttpClient:
+        """惰性创建并复用 HTTP 客户端。
+
+        **为什么不在 ``__init__`` 里建**：``HttpClient`` 会读代理配置、准备连接池与 ``DiskCache``。用户在「只写标签」模式下（``write_only``）压根不需要联网，构造时建客户端就是白建一个连接池 + 打开磁盘缓存目录。
+        惰性之后，整个只写流程一次网络对象都不会创建。
+
+        只建一次并缓存到 ``_client``：同一批的几百首要共用连接池与缓存，每次新建会让 TCP 连接反复重建、磁盘缓存反复打开。
+        """
         if self._client is None:
             self._client = HttpClient(
                 proxy=self.settings.http_proxy,
@@ -94,6 +117,14 @@ class Processor:
         return self._client
 
     def matcher(self) -> Matcher:
+        """按当前设置装配一个匹配器。
+
+        ``threshold`` 显式钳到 ``0.3..0.95``：配置值会被手改、会被旧版本带来，而阈值直接决定「匹配/待复核」的分界 —— 0 会让全库都算匹配成功，1.0 会让全库都进待复核队列。
+
+        六个 ``use_*`` 开关逐个传而不是把 ``settings`` 整个递进去：``Matcher`` 在 ``pipeline`` 层，不该认识 ``Settings`` 这个配置对象 —— 显式参数让它保持可独立测试（测试里直接构造一个只开 musicbrainz 的匹配器）。
+
+        每次 ``run`` 现造一个新的而不是缓存：设置可能在批处理之间被改，匹配器要跟着变。它本身只是持有几个引用，构造成本可忽略。
+        """
         s = self.settings
         return Matcher(
             self.client,
@@ -107,17 +138,50 @@ class Processor:
         )
 
     def emit(self, kind: str, payload: object) -> None:
+        """向 UI 发一个事件，**绝不因为回调抛异常而中断批处理**。
+
+        ``on_event`` 是界面层的槽函数，它内部可能因为控件已销毁、表格模型已重置而抛异常。这类异常与「标签写没写成功」毫无关系，但如果让它冒泡，就会从 ``emit`` 一路炸穿 ``run``，整批处理在第一个 UI 错误处停死 —— 用户会看到「处理到第 3 首就不动了」。
+
+        ``log.exception`` 保留完整栈：异常被吞了但必须留痕，否则下次排查「界面没更新」时完全无从下手。
+        ``# pragma: no cover`` 标在 except 上：这条分支在测试里不该被走到，覆盖率统计把它排除。
+        """
         try:
             self.on_event(kind, payload)
         except Exception:  # pragma: no cover - UI 回调异常不应影响处理
             log.exception("事件回调异常")
 
     def cancel(self) -> None:
+        """请求取消（只置标志位，立即返回）。
+
+        **不能在这里做任何阻塞动作**：本方法通常由 UI 线程的「取消」按钮直接调用，若它去等处理线程收尾，界面就会卡住直到当前这首处理完。
+
+        真正生效是在 ``run`` 的循环里：每首开头查 ``cancel_event.is_set()``，置真则跳过该首。所以取消是**合作式**的 —— 正在写标签的那一首会写完，已经落盘的也不会回滚，这是刻意的（回滚中途写坏的标签比留着更危险）。
+        """
         self.cancel_event.set()
 
     # ------------------------------------------------------------ 批量
 
     def run(self, tracks: list[Track], options: Optional[BatchOptions] = None) -> RunSummary:
+        """跑完一整批（五个阶段，按顺序且各自检查取消）。
+
+        ``cancel_event.clear()`` 在开头：同一个 ``Processor`` 可能被重复使用（用户取消后又点开始），不清就会一进去立刻全部取消。
+
+        阶段划分与顺序是这份实现的核心：
+
+        1. **只写模式**（``write_only``）直接短路：用户已手动确认/编辑过，跳掉匹配与清洗，只落盘；
+        2. **匹配（纯内存）**：必须先全部匹配完再写。同一张专辑的曲目要能互相投票统一专辑名与年份，否则 MusicBrainz 会把它们匹配到演唱会版、精选集、重发版等不同发行版，一批文件写出十种专辑名；
+        3. **专辑一致性收敛** + **艺术家书写体统一**：都是「组内多数投票」；
+        4. **落盘**：过滤掉 ``UNSUPPORTED`` / ``SKIPPED`` / ``FAILED`` 后再写；
+        5. **重命名** → **文件夹封面**：顺序不能换，重命名模板可能创建子文件夹，封面必须落在最终目录里。
+
+        几个刻意的细节：
+
+        * ``cue_track is not None`` 的条目跳过匹配与写入 —— 整轨展开出的分轨共用同一个物理文件，逐条写入会对同一文件重复处理 N 次；
+        * 每首 ``time.sleep(0)``：主动让出 GIL，让 UI 线程能及时刷新进度条；
+        * 单个曲目的异常被逐个捕获并记 ``FAILED``，不让一只坏文件打断整批。
+
+        ``emit("finish", summary)`` 无条件发（包括被取消的情况）—— 界面靠它恢复按钮状态，少发一次按钮就永远停在「处理中」。
+        """
         opts = options or BatchOptions(
             match_online=self.settings.online_enabled and not self.settings.offline_mode,
             clean_watermark=self.settings.watermark_enabled,
@@ -203,6 +267,10 @@ class Processor:
         return summary
 
     def _mark_cancelled(self, track: Track) -> None:
+        """把一首标记成「因取消而跳过」。
+
+        ``if track.status not in (DONE, FAILED)`` 才改状态：已经写完的曲目不能因为后面按了取消就被改成 SKIPPED —— 那会让用户以为它没写成功，重新处理一遍。
+        """
         track.note("用户取消")
         if track.status not in (TrackStatus.DONE, TrackStatus.FAILED):
             track.status = TrackStatus.SKIPPED
@@ -410,6 +478,14 @@ class Processor:
 
     @staticmethod
     def _album_hint(track: Track) -> str:
+        """从所在文件夹名猜专辑名，**任何异常都返回空串**。
+
+        这是给匹配器的提示词，属于「有更好、没有也能跑」的附加信息。
+        ``guess_album_from_folder`` 会做目录名规范化（去「[FLAC]」「(2003)」等后缀），但目录名千奇百怪，规范化逻辑遇到预料之外的格式可能抛异常。
+        为了一个提示词让整首曲目处理失败是不划算的，所以这里整体兜住。
+
+        ``staticmethod``：不读 ``self`` 的任何状态，纯函数。
+        """
         try:
             return guess_album_from_folder(track.path.parent)
         except Exception:  # noqa: BLE001
@@ -518,6 +594,15 @@ class Processor:
     # ------------------------------------------------------------ 子步骤
 
     def _fallback_tags(self, track: Track):
+        """拿不到网络匹配结果时的兜底标签：先按文件名猜，再用 CUE 覆盖。
+
+        ``guess_from_filename`` 处理 ``01 - 艺术家 - 标题.flac`` 这类命名约定 —— 用户的曲库往往有相当一部分文件名里就带着完整信息。
+
+        **单轨 CUE 优先于文件名猜测**：``len(track.cue.tracks) == 1`` 时用 CUE 里的标题与演奏者覆盖。CUE 是随碟发布的正规元数据，而文件名是用户随手重命名的产物，可信度明显更高。
+        多轨 CUE 不走这条分支：那是整轨文件，标签由 CUE 逐轨提供，不需要在单曲兜底里处理。
+
+        逐字段覆盖而不是整体替换：CUE 可能只写了标题没写演奏者，此时应保留文件名猜出的艺术家。
+        """
         guessed = guess_from_filename(track.path)
         if track.cue and len(track.cue.tracks) == 1:
             only = track.cue.tracks[0]
@@ -533,6 +618,21 @@ class Processor:
         result: Optional[MatchResult],
         local_lyrics: str,
     ) -> None:
+        """决定歌词取哪一份、按哪种模式落地（**不写盘**）。
+
+        四种来源的优先级：**本地歌词文件**（``use_local_lyrics`` 开启且存在）→ 网络匹配结果 → 原标签内嵌歌词。
+        本地文件排第一是因为它通常是最新、用户自己校对过的；而网络结果里若有 ``prefer_synced`` 且拿到逐行时间轴，用 ``synced`` 而不是纯文本 —— 逐行版对播放器的价值高得多。
+
+        ``clean_lyrics`` 只在返回非空时才采纳：清理函数可能把整段「只有制作人员名单」的歌词全部过滤掉，那时保留原文比留下空串好。
+
+        两种落地模式**分开处理**且可以同时开：
+
+        * ``EMBED``：写进 ``working.lyrics``，走正常的标签写入链路；
+        * ``SIDECAR``：**只记在 ``track.lyrics_sidecar``，不落盘**。
+          真正写文件放到 ``finish_one`` —— 因为重命名阶段会改路径，现在写出的 ``.lrc`` 会「掉队」在原目录里。
+
+        ``changed_fields`` 只对 EMBED 追加 ``lyrics``：旁挂文件不影响音频标签，不该让 ``_write`` 误判「有变更」。
+        """
         s = self.settings
         mode = s.lyrics_mode_enum()
         text = ""
@@ -565,6 +665,14 @@ class Processor:
             track.lyrics_sidecar = text
 
     def _write_lyrics_sidecar(self, track: Track) -> None:
+        """把待写的旁挂歌词落盘（在路径最终确定之后调）。
+
+        两道前置检查对应两件事：``lyrics_sidecar`` 为空说明这首没拿到歌词；模式不含 ``SIDECAR`` 说明用户只想要内嵌 —— 后者是必要的重复判断，因为模式可能在匹配阶段之后、写入阶段之前被改（``BOTH`` 改成 ``EMBED``）。
+
+        ``OSError`` 被转成 note 而不是抛：歌词写不进去（目录只读、同名文件被占用）不该让整首标签写入失败 —— 音频标签才是主体，歌词是附加物。
+
+        note 里带 ``track.lyrics_src``：用户需要知道这份歌词是本地找的还是网上抓的，「来源不明」的歌词在质量上要打折扣。
+        """
         if not track.lyrics_sidecar:
             return
         mode = self.settings.lyrics_mode_enum()
@@ -577,6 +685,21 @@ class Processor:
             track.note(f"歌词文件写入失败：{exc}")
 
     def _write(self, track: Track, opts: BatchOptions) -> None:
+        """把一首的标签变更真正落盘。
+
+        **先重算差异**（``working`` 比 ``original``）而不是直接信任 ``changed_fields``：那个列表是各阶段「追加进去」的，只增不减；用户可能先改了专辑名又改回去，或者在待复核界面撤销了改动。以属性值比值为准，才不会有「没变却报写入成功」。
+
+        封面单独判（``cover_changed``）：封面上是 ``bytes``，不在 ``changed_fields`` 的字段名体系里。
+
+        无变更时按状态分流，这个分流很关键：
+
+        * ``MATCHED`` → ``DONE`` + 「标签无变化」—— 匹配成功且内容本就对，是正常完成；
+        * ``NEEDS_REVIEW`` → **保持原状**，不改成 SKIPPED。待复核是用户待办，改成跳过就把它从待办队列里抹掉了；
+        * 其余 → ``SKIPPED``。
+
+        成功时 ``track.original = track.working.copy()``：不更新基线的话，用户在同一个会话里再点一次保存会认为「什么都没变」而跳过写入。
+        ``copy()`` 不能省 —— 直接赋值会让 ``original`` 与 ``working`` 变成同一对象，后续任何编辑都同时改了两边，差异永远算不出来。
+        """
         s = self.settings
         changed = [
             f for f in track.changed_fields
@@ -619,6 +742,12 @@ class Processor:
         s = self.settings
 
         def on_progress(index: int, total: int, folder: Path) -> None:
+            """封面生成进度回调（嵌套函数，只在 ``_ensure_folder_covers`` 内可见）。
+
+            只转成 ``cover_progress`` 事件，不做节流 —— ``ensure_folder_covers`` 本身按「文件夹」而非「曲目」回调，一次批处理里文件夹数量远小于曲目数，频率天然够低。
+
+            ``folder`` 参数收下但不用：界面上只需要「第几个 / 共几个」，具体目录名对用户没有意义（他们看的是整批进度）。
+            """
             self.emit("cover_progress", (index, total))
 
         summary = ensure_folder_covers(
@@ -635,6 +764,16 @@ class Processor:
         self.emit("cover_summary", summary)
 
     def _batch_rename(self, tracks: list[Track]) -> None:
+        """按模板批量重命名（成功的那批里才做）。
+
+        候选只取 ``DONE`` / ``MATCHED`` / ``NEEDS_REVIEW``：``FAILED`` 的文件连标签都没写成，改名只会让用户更难找回它；``UNSUPPORTED`` / ``SKIPPED`` 同理。
+
+        ``build_plan`` 与 ``execute_plan`` 分开：先算出完整计划（含冲突检测），再统一执行 —— 边算边改会让后面文件的「目标名是否已被占用」判断基于已经变化过的目录状态，出现连环覆盖。
+
+        **同名 ``.lrc`` 必须跟着改名**，否则歌词就「掉队」了：音频改名成功但歌词还叫旧名字，播放器再也找不到它。改名失败只记 note 不中断 —— 音频已经改好了，为一首歌放弃整批不合适。
+
+        两轮遍历：第一轮只处理歌词跟随与 note，第二轮才统一 ``emit("track")``。这样界面上的「已重命名」提示集中在最后一起刷，不在中途一条条跳。
+        """
         s = self.settings
         candidates = [
             t for t in tracks

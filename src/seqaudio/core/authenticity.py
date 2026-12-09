@@ -44,7 +44,6 @@ from __future__ import annotations
 import logging
 import shutil
 import subprocess
-import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
@@ -312,10 +311,20 @@ class AuthenticityResult:
 
     @property
     def is_true_lossless(self) -> bool:
+        """结论是否为「真无损」或「真 DSD」。
+
+        DSD 也算真无损：DSD 本身是有损于原始模拟信号的编码，但在本工具的语境里
+        「真假」指的是「有没有被 PCM 有损转码冒充」，DSD 直出不存在这个问题。
+        """
         return self.verdict in (VERDICT_TRUE, VERDICT_DSD)
 
     @property
     def is_suspicious(self) -> bool:
+        """结论是否属于「可疑」（假无损 / 疑似 / 假 DSD / 升频 / 升位深）。
+
+        与 ``is_true_lossless`` 不是互补关系：还有「无法判定」这一档，
+        既不真也不可疑，所以两个属性都写成白名单而不是互相取反。
+        """
         return self.verdict in (
             VERDICT_FAKE,
             VERDICT_SUSPECT,
@@ -326,12 +335,26 @@ class AuthenticityResult:
 
     @property
     def text(self) -> str:
+        """给人看的短结论。
+
+        ``VERDICT_UNKNOWN`` 时回落到 ``error``：只说「无法判定」而不说为什么
+        （缺 ffmpeg、解码失败、时长太短）等于什么也没告诉用户。
+        """
         if self.verdict == VERDICT_UNKNOWN:
             return self.error or VERDICT_UNKNOWN
         return self.verdict
 
     @property
     def detail_text(self) -> str:
+        """结论的依据说明（写进日志、报表与隔离区记录）。
+
+        低规格走 ``reasons`` 拼接：降采样与降位深可以同时成立，只报第一条会
+        让用户改完采样率再跑一遍才发现位深也不对。
+
+        DSD 分支刻意不报「带宽百分比」：DSD 的 Nyquist 是 352.5/705.2 kHz，
+        按 PCM 的口径算出来永远接近 100%，这个数字对 DSD 毫无意义，
+        DSD 要看的是内容边界与噪声整形斜率。
+        """
         if self.verdict == VERDICT_UNKNOWN:
             return self.error or "未能分析"
         if self.spec_low:
@@ -388,6 +411,11 @@ def find_ffmpeg() -> Optional[str]:
 
 
 def ffmpeg_available() -> bool:
+    """本机是否可用 ffmpeg（随包 / imageio-ffmpeg / 系统 PATH 三处任一）。
+
+    用「能不能拿到可执行路径」判断而不是尝试调用一次：调用要起进程，
+    在鉴定的前置检查里做一遍会让按钮有明显的卡顿感。
+    """
     return find_ffmpeg() is not None
 
 
@@ -737,6 +765,14 @@ def _ultrasonic_decay(
         return 0.0, 0.0, -200.0
 
     def band(lo: float, hi: float) -> float:
+        """取某个频段内的中值电平（相对频谱峰值），无数据时返回 -200 dB。
+
+        用中值而不是均值：超声段常有单根窄带干扰（开关电源的固定频点），
+        均值会被它整体抬高，中值对这种离群点免疫。
+
+        ``-200.0`` 作为「无数据」哨兵而不是 0：频谱是相对峰值的 dB 值，
+        0 表示「和峰值一样响」，用它当缺失值会让判据误以为超声段能量极高。
+        """
         mask = (freqs >= lo) & (freqs <= hi)
         if not np.any(mask):
             return -200.0
@@ -879,6 +915,14 @@ def _band_corr_detrend(
     """
     def detrend(x: np.ndarray, span: int) -> np.ndarray:
         # 中值滤波（约 500Hz 窗口）估计宏观包络，减去得到峰谷残余
+        """去掉宏观趋势，只保留峰谷起伏（中值滤波估计包络后相减）。
+
+        窗口约 500 Hz：太窄会把真实的频谱峰当成趋势抹掉，太宽则去不干净
+        「随频率衰减」的宏观斜率 —— 而正是这个斜率让不相关的两段也长得像。
+
+        ``mode="edge"`` 填充：频谱两端没有邻居，用零填充会在边界造出一个
+        巨大的假峰，把相关系数拉低。
+        """
         if span < 3 or span >= len(x):
             return x
         pad = np.pad(x, (span // 2, span // 2), mode="edge")
@@ -2547,6 +2591,12 @@ GROUP_LABELS = {
 
 
 def group_of(verdict: str) -> str:
+    """把具体判定结论归到四组之一：真无损 / 假无损 / 可疑 / 未鉴定。
+
+    具体结论有七八种（假无损、假 DSD、升频、升位深、无法判定……），
+    但界面的筛选胶囊只有四组。归组逻辑放在 core 而不是 UI：筛选、统计、
+    报表都要用它，任何一处各写一份都会让胶囊上的数字与实际筛出的行数对不上。
+    """
     for key, members in VERDICT_GROUPS.items():
         if verdict in members:
             return key

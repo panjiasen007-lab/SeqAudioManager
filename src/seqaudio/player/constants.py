@@ -232,6 +232,11 @@ class OutputMode(str, enum.Enum):
 
     @property
     def i18n_key(self) -> str:
+        """输出模式的翻译键（``dev_mode_shared`` 等）。
+
+        键由枚举 value 拼出来而不是手写映射表：新增一档模式时只要 value 命名
+        守规范就自动有键，忘了加映射表才是这类代码最常见的漏翻译原因。
+        """
         return f"dev_mode_{self.value}"
 
     @property
@@ -310,6 +315,7 @@ class PlayMode(str, enum.Enum):
 
     @property
     def i18n_key(self) -> str:
+        """播放模式的翻译键（``pl_mode_sequential`` 等）。"""
         return f"pl_mode_{self.value}"
 
 
@@ -331,6 +337,11 @@ class StageStatus(str, enum.Enum):
 
     @property
     def i18n_key(self) -> str:
+        """信号路径状态的翻译键（``sig_status_changed`` 等）。
+
+        ``.lower()``：枚举 value 是 ``CHANGED`` 这种大写常量，而翻译表的键
+        统一用小写，在这里转一次省得每个调用点各写一遍。
+        """
         return f"sig_status_{self.value.lower()}"
 
 

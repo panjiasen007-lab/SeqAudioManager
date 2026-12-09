@@ -83,6 +83,19 @@ class PlayerBridge(QObject):
     _relay = Signal(str, object)
 
     def __init__(self, settings: Settings, parent: Optional[QObject] = None):
+        """建桥接：创建引擎、装好跨线程转发、启动位置轮询定时器。
+
+        几个不显眼但重要的点：
+
+        * ``_relay`` 用 ``Qt.QueuedConnection`` 连接到 ``_deliver``：引擎事件来自
+          音频/解码线程，直接改控件会崩，必须先排回 GUI 线程。
+        * ``setTimerType(Qt.CoarseTimer)``：位置轮询只需要 100 ms 级精度，粗定时器
+          能把多次唤醒合并，省 CPU 也省电（笔记本上这一项差别很明显）。
+        * ``self._engine.on_error = None``：错误统一走 ``on_event`` 的 ``error`` 事件，
+          两套回调同时开着会让同一个错误弹两次窗。
+        * 最后把 ``_engine_playing`` 注册给 ``devices`` 层 —— 依赖方向是本桥 → 
+          ``devices``，不是反过来，符合分层架构。
+        """
         super().__init__(parent)
         self.settings = settings or Settings()
         self._engine = PlayerEngine(self.settings, on_event=self._on_engine_event)
@@ -127,9 +140,15 @@ class PlayerBridge(QObject):
 
     @property
     def timer(self) -> QTimer:
+        """位置轮询定时器。主窗口在窗口隐藏时调 ``stop()`` 省电。"""
         return self._timer
 
     def state(self) -> str:
+        """引擎状态的字符串值（``PLAYING`` / ``PAUSED`` …）。
+
+        统一取 ``.value``：调用方（界面、测试）只想要字符串，不想 import
+        ``PlayerState`` 并处理枚举差异。
+        """
         return str(getattr(self._engine.state, "value", self._engine.state))
 
     def _engine_playing(self) -> bool:
@@ -156,12 +175,21 @@ class PlayerBridge(QObject):
             return []
 
     def queue_index(self) -> int:
+        """当前队列项的下标；取不到返回 ``-1``。
+
+        ``-1`` 是「没有当前项」的统一表示，界面据此把「上一首/下一首」置灰。
+        """
         try:
             return int(self._engine.queue.index)
         except Exception:  # noqa: BLE001
             return -1
 
     def pending_resume_ms(self) -> int:
+        """会话恢复后待用的定位点（毫秒）。
+
+        首次 ``play`` 时会被消费掉并清零 —— 用户看到的是「打开软件，接着上次
+        听到的地方继续」，而不是从头开始。
+        """
         return int(self._resume_ms)
 
     # ------------------------------------------------------------ 生命周期
@@ -411,12 +439,23 @@ class PlayerBridge(QObject):
         return self.play_current()
 
     def pause(self) -> bool:
+        """暂停播放；失败返回 ``False``（不抛）。
+
+        走 ``_safe`` 包装：引擎在设备被拔掉等情况下会抛，直接冒到按钮回调里
+        会让整个界面崩掉。返回布尔让调用方决定要不要提示。
+        """
         return bool(self._safe("暂停", lambda: self._engine.pause(), False))
 
     def stop(self) -> bool:
+        """停止播放并回到起点；失败返回 ``False``。"""
         return bool(self._safe("停止", lambda: self._engine.stop(), False))
 
     def next(self) -> bool:
+        """切到下一首；被守卫拦下时发 ``errorRaised`` 并返回 ``False``。
+
+        先 ``_guard`` 再 ``_safe``：守卫拒绝（如正在批处理）是一个需要告诉用户的
+        业务状态，直接静默返回会让用户以为按钮坏了。
+        """
         reason = self._guard("下一首")
         if reason is not None:
             self.errorRaised.emit(reason)
@@ -424,6 +463,7 @@ class PlayerBridge(QObject):
         return bool(self._safe("下一首", lambda: self._engine.next(), False))
 
     def prev(self) -> bool:
+        """切到上一首；与 ``next`` 同一套守卫 + 容错约定。"""
         reason = self._guard("上一首")
         if reason is not None:
             self.errorRaised.emit(reason)
@@ -455,12 +495,28 @@ class PlayerBridge(QObject):
         return str(value)
 
     def set_eq_gains(self, gains: list[float]) -> None:
+        """设置 31 段均衡器增益（GUI 线程 → 引擎，引擎内部转给 DSP）。
+
+        ``list(gains)`` 拷一份：调用方可能复用同一个列表对象继续改，不拷贝会让
+        引擎持有的数组在背后被改掉。
+        """
         self._safe("设置均衡器", lambda: self._engine.set_eq_gains(list(gains)))
 
     def set_eq_enabled(self, enabled: bool) -> None:
+        """开关均衡器（转发到引擎，异常由 ``_safe`` 兜住）。
+
+        所有对引擎的调用都必须走 ``_safe``：引擎在切换设备或关闭过程中会
+        短暂处于「对象还在但内部流已销毁」的状态，裸调用会把异常抛到 UI
+        线程，表现为「点一下均衡器按钮就弹错误框」。
+        """
         self._safe("切换均衡器", lambda: self._engine.set_eq_enabled(bool(enabled)))
 
     def set_bypass(self, on: bool) -> None:
+        """开关 DSP 直通（``True`` = 完全不动样本）。
+
+        直通与整数通路相关：开了直通才可能走 int 通路，所以在切这个开关时
+        引擎会重新裁决样本格式。
+        """
         self._safe("切换直通", lambda: self._engine.set_bypass(bool(on)))
 
     def set_output(
@@ -487,6 +543,7 @@ class PlayerBridge(QObject):
         return str(getattr(value, "value", value))
 
     def reconnect(self) -> bool:
+        """重建输出流（改设备/改模式/设备被拔出后调用）；失败返回 ``False``。"""
         return bool(self._safe("重新连接设备", lambda: self._engine.reconnect(), False))
 
     def set_busy(self, busy: bool) -> None:
@@ -515,6 +572,11 @@ class PlayerBridge(QObject):
         后者让界面（不允许 import player）也能把队列项搬来搬去。
         """
         def _run() -> int:
+            """闭包：把入参统一成 ``QueueItem`` 后整队加载或追加，返回新长度。
+
+            ``self._engine.set_queue(queue)`` 必须调用：队列对象是可变结构，引擎需要
+            一次「队列已换」的通知来重建播放上下文（尤其是当前下标）。
+            """
             queue = self._engine.queue
             converted = [self._as_queue_item(entry) for entry in tracks]
             if replace:
@@ -531,6 +593,11 @@ class PlayerBridge(QObject):
     def play_next(self, track: Any) -> int:
         """「下一首播放」：插到当前项之后，返回新下标（失败 ``-1``）。"""
         def _run() -> int:
+            """闭包：把新项插到当前项之后，返回新下标（失败 ``-1``）。
+
+            「下一首播放」的语义是**插在当前项之后**而不是队尾 —— 这是用户点这个
+            菜单项时期望的行为。
+            """
             item = self._as_queue_item(track)
             if item is None:
                 return -1
@@ -560,6 +627,11 @@ class PlayerBridge(QObject):
     def play_index(self, index: int) -> bool:
         """跳到队列第 ``index`` 项并起播。"""
         def _run() -> bool:
+            """闭包：跳到第 ``index`` 项并起播；跳失败返回 ``False``。
+
+            ``jump_to`` 越界返回 ``None``，这里转成 ``False`` 而不是抛 —— 界面上的
+            双击位置可能因为并发删项已经失效，静默失败比崩掉好。
+            """
             queue = self._engine.queue
             item = queue.jump_to(int(index))
             if item is None:
@@ -571,6 +643,11 @@ class PlayerBridge(QObject):
     def remove_index(self, index: int) -> bool:
         """从队列移除一项（当前项被移除且仍在播时由引擎自行处理）。"""
         def _run() -> bool:
+            """闭包：移除一项并同步队列。
+
+            返回值只看 ``removed is not None``：``remove_at`` 返回被删的项本身，
+            用它同时表达「成功」与「删了哪个」。
+            """
             queue = self._engine.queue
             removed = queue.remove_at(int(index))
             self._engine.set_queue(queue)
@@ -581,6 +658,11 @@ class PlayerBridge(QObject):
     def clear_queue(self) -> None:
         """清空队列（先停播，避免停在已不存在的项上）。"""
         def _run() -> None:
+            """闭包：先停播再清空队列。
+
+            顺序不能反：先清空会让引擎停在一个已不存在的项上，某些实现会因此在
+            下一帧 poll 里取下标越界。
+            """
             self._safe("停止", lambda: self._engine.stop())
             queue = self._engine.queue
             queue.clear()
@@ -591,6 +673,11 @@ class PlayerBridge(QObject):
     def move_queue_item(self, source: int, target: int) -> bool:
         """拖拽排序用的队列移动（队列面板本轮未启用拖拽，接口先留）。"""
         def _run() -> bool:
+            """闭包：把 ``source`` 项移到 ``target`` 位置。
+
+            只在移动成功时才 ``set_queue``：失败（越界）时通知引擎没有任何意义，
+            反而可能触发一次多余的队列重建。
+            """
             queue = self._engine.queue
             ok = queue.move(int(source), int(target))
             if ok:
@@ -612,6 +699,11 @@ class PlayerBridge(QObject):
                 兼容既有调用方与测试。
         """
         def _run() -> list[dict[str, Any]]:
+            """闭包：枚举输出设备并投影成字典列表。
+
+            返回字典而不是 ``DeviceInfo``：``ui`` 层不允许 import ``player``，
+            所以在这一层完成类型转换 —— 这是跨层边界上少见的「以字典为契约」的做法。
+            """
             from ..player.devices import list_output_devices
 
             # backend 是本方法的局部参数，闭包按引用捕获后不会再被改写。
@@ -623,9 +715,15 @@ class PlayerBridge(QObject):
         return list(self._safe("枚举输出设备", _run, []) or [])
 
     def snapshot(self) -> dict[str, Any]:
+        """取引擎的完整播放快照（界面每秒轮询一次）。
+
+        失败时给空字典而不是 ``None``：调用方大量使用 ``snap.get(...)``，
+        返回 ``None`` 会立刻 AttributeError。
+        """
         return dict(self._safe("读取播放快照", self._engine.snapshot, {}) or {})
 
     def signal_snapshot(self) -> list[dict[str, Any]]:
+        """取信号路径各环节的快照列表（用于面板上标注「改变/旁路」）。"""
         return list(self._safe("读取信号路径", lambda: self._engine.signal_path.snapshot(), []) or [])
 
     def refresh_signal(self) -> None:
@@ -742,6 +840,11 @@ class PlayerBridge(QObject):
     def save_session(self) -> bool:
         """把「队列 + 位置 + 模式 + 设备 + 音量 + EQ」写进会话文件。"""
         def _run() -> bool:
+            """闭包：把当前队列与位置写入会话文件。
+
+            返回 ``False`` 时不抛：会话恢复是「有则更好」的功能，写不进去最多是
+            下次打开没有续播，不该弹错误框。
+            """
             session = PlaybackSession.capture(self._engine)
             position = int(self._engine.position_ms())
             if position > 0:
@@ -753,6 +856,7 @@ class PlayerBridge(QObject):
     def clear_session(self) -> None:
         """删掉会话文件（用户关闭「恢复会话」时用）。"""
         def _run() -> None:
+            """闭包：删除会话文件（用户主动「清除续播」时）。"""
             from ..core.paths import session_path
 
             try:

@@ -118,11 +118,20 @@ class DecodeSpec:
 
     @property
     def block_bytes(self) -> int:
-        """一个解码块的字节数。"""
+        """一个解码块的字节数 = 单帧字节数 × 块内帧数。
+
+        这个值直接喂给 ffmpeg 的 ``-frames:a`` 与 ``read`` 的长度：算错会让
+        每次读到的字节数不是整数帧，切出来的样点跨帧错位，听感是持续的低频
+        嗡声而不是明显的爆音 —— 所以这里用乘而不是自己另算一遍。"""
         return self.frame_bytes * int(self.block_frames)
 
     @property
     def start_sec(self) -> float:
+        """播放起点（秒），由 ``start_ms`` 换算并夹到非负。
+
+        CUE 分轨的起点来自索引表，脏 CUE 里出现过负偏移，这里夹一次比在每个
+        调用点判断更省心 —— 负起点会让 ``drag`` 到越界位置，ffmpeg 直接不开流。
+        """
         return max(0.0, self.start_ms / 1000.0)
 
     @property
@@ -341,6 +350,14 @@ class FfmpegDecoder:
         on_error: Optional[Callable[[str], None]] = None,
         on_eof: Optional[Callable[[], None]] = None,
     ) -> None:
+        """准备解码器（此时**不**启动 ffmpeg 进程）。
+
+        ``ring`` 可为 ``None``：测试与「只解码不播放」的路径不需要环形缓冲，
+        此时 ``read_block`` 由调用方自己驱动。
+
+        ``on_error`` / ``on_eof`` 会在解码线程里被调用，实现方不得碰 Qt 控件 ——
+        这条约束写在类文档里，这里再没有强制手段，只能靠注释反复提醒。
+        """
         self.spec = spec
         self.ring = ring
         self._ffmpeg_path = ffmpeg_path
@@ -483,7 +500,11 @@ class FfmpegDecoder:
 
     @property
     def frames_pushed(self) -> int:
-        """累计产出帧数。"""
+        """累计已写入环形缓冲的帧数（含因环满被丢弃的部分）。
+
+        用它算播放位置而不是读环里的可读量：缓冲区总要存几十毫秒的存量，
+        按可读量算出来的位置会一直落后于用户实际听到的声音，而且进度条会
+        随着缓冲水位来回抖动。"""
         return self._frames_pushed
 
     @property
@@ -493,6 +514,11 @@ class FfmpegDecoder:
 
     @property
     def at_eof(self) -> bool:
+        """ffmpeg 是否已经结束（正常读完或出错退出都算）。
+
+        用 ``Event`` 而不是布尔量：这个标记要在解码线程里写、在 UI 线程里读，
+        ``threading.Event`` 自带内存屏障，裸 bool 在多核上可能读到旧值。
+        """
         return self._eof.is_set()
 
     @property
@@ -512,7 +538,12 @@ class FfmpegDecoder:
         self._gate.clear()
 
     def resume_feeding(self) -> None:
-        """恢复向环形缓冲喂数据。"""
+        """恢复向环形缓冲喂数据（继续播放时用）。
+
+        只 ``Event.set()`` 而不等线程真正恢复：本方法是 UI 线程调的，
+        等它会把界面卡住几十毫秒，而这段等待对正确性毫无帮助 —— 环里还有
+        存量，从按下继续到听到声音本来就允许有一个缓冲期的延迟。
+        """
         self._gate.set()
 
     # ------------------------------------------------------------ 读块
@@ -649,6 +680,12 @@ class FfmpegDecoder:
             pass
 
     def _report_error(self, message: str) -> None:
+        """统一错误出口：先记日志，再回调宿主（如果有）。
+
+        ``except BaseException`` 而不是 ``Exception``：回调实现里一个笔误
+        （例如 ``SystemExit`` 或断言）会让解码线程静默死掉，而静默死掉的后果是
+        整场播放没有声音、也没有任何提示。宁可吞掉并记日志，也不能让线程终止。
+        """
         log.error("%s", message)
         if self._on_error is None:
             return
@@ -714,6 +751,11 @@ class _InfoLike:
         channels: int = 0,
         dsd_rate: Optional[str] = None,
     ) -> None:
+        """构造一个只带「位深/采样率/声道/DSD」四个属性的轻量替身。
+
+        ``__slots__`` 而非普通类：这个对象在每次开流时都会新建，
+        ``_pick_sample_fmt`` 之类的函数只读几个属性，用 slots 能省掉一份 ``__dict__``。
+        """
         self.fmt = fmt
         self.sample_rate = sample_rate
         self.bit_depth = bit_depth

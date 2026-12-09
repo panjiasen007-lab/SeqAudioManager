@@ -37,6 +37,11 @@ class CoverSummary:
     failed: int = 0        # 三路全空，未生成
 
     def text(self) -> str:
+        """一行汇总文案（文件夹数 / 生成 / 已有 / 失败 + 三种来源明细）。
+
+        括注里把「内存 / 专辑 / 歌手」三个来源分开计数：用户看到「生成 40」
+        却不知道有多少是拿歌手照凑的，而这两者的质量差别很大。
+        """
         return (
             f"文件夹封面：共 {self.folders} 个文件夹，生成 {self.created}，"
             f"已有 {self.existing}，失败 {self.failed}"
@@ -45,6 +50,14 @@ class CoverSummary:
 
 
 def _group_by_folder(tracks: list[Track]) -> dict[Path, list[Track]]:
+    """按所在目录把曲目分组（跳过不支持/跳过/失败的行）。
+
+    跳过三种状态：这些曲目连元数据都没读出来，拿它们的专辑名去搜封面
+    只会搜到一堆无关结果，最后往文件夹里放一张错图。
+
+    ``except OSError`` 包住 ``track.path.parent``：Windows 上路径过长时
+    取父目录本身就会抛异常。
+    """
     groups: dict[Path, list[Track]] = defaultdict(list)
     for track in tracks:
         if track.status in (TrackStatus.UNSUPPORTED, TrackStatus.SKIPPED, TrackStatus.FAILED):
@@ -57,6 +70,12 @@ def _group_by_folder(tracks: list[Track]) -> dict[Path, list[Track]]:
 
 
 def _first_nonempty(tracks: list[Track], field: str) -> str:
+    """取组内第一条非空的字段值（专辑名/歌手名用）。
+
+    按列表顺序取首个而非「投票」：封面是按文件夹生成的，同一目录里
+    专辑名不一致通常是脏数据，取第一条与用户看到的列表顺序一致，
+    比统计众数更好解释。
+    """
     for track in tracks:
         value = track.working.get(field) or track.original.get(field)
         if value:
@@ -136,6 +155,14 @@ def _make_one(
     use_deezer: bool,
 ) -> bool:
     # 1) 内存里已匹配/内嵌的封面
+    """为单个文件夹生成一张封面（内存 → 专辑封面 → 歌手照 三级回退）。
+
+    三级回退的顺序不能改：内嵌封面最准（就是这张专辑的），其次是按专辑名
+    搜到的封面，最后才是歌手照（肯定不是这张专辑，但至少是这个人）。
+    反过来会把大量专辑封面换成歌手头像。
+
+    返回 ``bool`` 表示是否真的写出了文件，供汇总计数用。
+    """
     img, mime = cover_mod.first_cover(group)
     if img:
         try:

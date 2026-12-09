@@ -51,6 +51,26 @@ class SettingsPanel(QWidget):
     dopCapabilityRefreshRequested = Signal()
 
     def __init__(self, settings: Settings, parent=None):
+        """构建右侧参数面板：五个页签 + 底部固定保存条。
+
+        页签按「用户思考顺序」而非代码模块划分：匹配 → 歌词 → 写入 → 外观 → 播放。
+        写盘相关的五张卡片（写入/水印/重命名/扫描/去重）挤在同一个页里，是因为它们
+        共享同一个心智动作「处理完要不要动文件」。
+
+        每个页签内套一层 ``QScrollArea`` 且 ``setWidgetResizable(True)``：面板宽度
+        可拖到 900px，卡片高度之和会超过窗口高度，不套滚动区在矮屏上会把底部保存条
+        挤到窗口外面 —— 保存条是**必须常在**的，所以它不进页签、直接挂在 root 布局。
+
+        ``_sticky_notice`` 与 ``_auto_downgrading`` 是 E11 的两个状态位：严格模式被
+        自动降级时那条说明必须"粘住"，不能被后续能力摘要冲掉，详见
+        ``_set_capability_hint``。
+
+        构造最后 ``load_from`` + ``_set_dirty(False)``：先把全部控件按 settings 填好，
+        再把脏标记清干净，否则载入过程每个 ``setChecked`` 都会把自己标成「未保存」。
+
+        ``setMaximumWidth(900)`` 而不是 560：窗口最大化时右侧面板能真正吃到空间，
+        不留下一条空白（需求 5）。
+        """
         super().__init__(parent)
         self.settings = settings
         self._loading = False
@@ -84,6 +104,7 @@ class SettingsPanel(QWidget):
                     self._build_watermark_card(),
                     self._build_rename_card(),
                     self._build_scan_card(),
+                    self._build_dedup_card(),
                 ],
             ),
             ("外观", [self._build_appearance_card(), self._build_ui_card()]),
@@ -152,6 +173,13 @@ class SettingsPanel(QWidget):
     # ------------------------------------------------------------ 卡片构建
 
     def _build_match_card(self) -> Card:
+        """匹配与覆盖卡片：已有标签怎么处理、置信度阈值、CUE 补全。
+
+        阈值下限 0.30 而不是 0：阈值调到 0 等于「任何结果都自动写入」，
+        低分结果的破坏力远大于省下的手工时间，不给这个选项。
+
+        ``setSingleStep(0.05)``：0.01 的步进要按十几次才动一格，实际没人这么用。
+        """
         card = Card("匹配与覆盖")
         self.conflict_combo = QComboBox()
         for mode in ConflictMode:
@@ -175,6 +203,18 @@ class SettingsPanel(QWidget):
         return card
 
     def _build_source_card(self) -> Card:
+        """联网数据源卡片：总开关 + 六个源 + 并发 / 超时 / 代理。
+
+        六个源之间是**优先级链**而不是平级开关：MusicBrainz 是元数据主源，
+        iTunes / 网易云 / QQ 音乐是兜底，LRCLIB / CAA 分别只管歌词与封面。
+        所以它们各自可关 —— 用户可能只信任其中一个源的元数据。
+
+        并发上限写死 8 而不是 32：这些公开接口都有速率限制，超过 8 并发基本等于
+        排队送 429，用户看到的只是「变慢了还老失败」。
+
+        代理留空表示用系统代理，不做任何探测：程序没有能力可靠判断系统代理是否
+        可用，猜错会让所有请求都走错通道。
+        """
         card = Card("联网数据源")
 
         self.online_check = QCheckBox("启用联网匹配与歌词下载")
@@ -223,6 +263,7 @@ class SettingsPanel(QWidget):
         return card
 
     def _build_lyrics_card(self) -> Card:
+        """歌词卡片：输出方式（外挂 / 内嵌 / 两者）+ 自动剔除广告。"""
         card = Card("歌词")
         self.lyrics_combo = QComboBox()
         for mode in LyricsMode:
@@ -236,6 +277,14 @@ class SettingsPanel(QWidget):
         return card
 
     def _build_write_card(self) -> Card:
+        """写入与备份卡片：写前备份、备份目录、ID3v2.3 兼容模式。
+
+        备份目录的「…」按钮只固定高度、宽度由最小宽度约束：不同主题的内边距不同，
+        写死 32px 宽会把省略号压没（只剩一个点，看着像坏控件）。
+
+        兼容模式默认关：ID3v2.3 + UTF-16 是给车载/老播放器用的，现代播放器读
+        ID3v2.4 + UTF-8 更好，无脑开启等于让所有人退化。
+        """
         card = Card("写入与备份")
 
         self.backup_check = QCheckBox("写入前自动备份原文件")
@@ -265,6 +314,18 @@ class SettingsPanel(QWidget):
         return card
 
     def _build_watermark_card(self) -> Card:
+        """水印清理卡片：广告后缀、曲目序号、歌名清洗、清空注释、简繁统一、屏蔽词。
+
+        「清空注释」的默认值与说明都写得比较重：注释字段里绝大多数内容是抓轨工具
+        塞的推广语，整段清空的收益远大于风险；但它同时会抹掉用户自己写的东西，
+        所以必须在 tooltip 里讲明白而不是只靠选项名。
+
+        ``words_edit`` 固定 62px 高：多行文本框放进参数面板必须给固定高度，
+        否则它会按内容长度伸缩，整个页签的高度随之跳动。
+
+        卡片标题带 ``theme.WARN`` 色：这一页的开关都会真的改文件内容，
+        用警示色和其他「只是配置」的卡片区分开。
+        """
         card = Card("水印清理", "", theme.WARN)
 
         self.watermark_check = QCheckBox("清理站点广告与推广后缀")
@@ -305,6 +366,14 @@ class SettingsPanel(QWidget):
         return card
 
     def _build_rename_card(self) -> Card:
+        """批量重命名卡片：总开关 + 模板 + 可用变量提示。
+
+        ``placeholderText`` 用 ``DEFAULT_TEMPLATE`` 而不是把默认值填进输入框：
+        填进去的话用户分不清「这是我设的」还是「这是默认的」，留空即用默认更好。
+
+        变量提示行写死成 QLabel 而不是做成帮助弹窗：模板是最常改的一项，
+        变量表必须一眼可见，多一次点击就多一次猜错。
+        """
         card = Card("批量重命名", "", theme.OK)
 
         self.rename_check = QCheckBox("处理完成后自动重命名")
@@ -326,6 +395,17 @@ class SettingsPanel(QWidget):
         return card
 
     def _build_scan_card(self) -> Card:
+        """扫描与过滤卡片：递归、最短时长、分轨格式、预间隙处理。
+
+        最短时长上限 3600 秒：再长的单曲极少，给个无上限的 SpinBox 反而让
+        用户能一路滚到 99999。
+
+        分轨格式两项都带体积说明（约原盘 60% / 与原盘相近）：只写 FLAC/WAV
+        用户不知道差在哪，而这是要落盘占空间的选项。
+
+        预间隙选项默认「归入前一轨」：这是 EAC 与 CUE 的行业惯例，
+        按下一轨 INDEX 00 截止是更"学术"的做法，不适合当默认。
+        """
         card = Card("扫描与过滤", "", theme.CYAN)
 
         self.recursive_check = QCheckBox("递归扫描子文件夹")
@@ -363,7 +443,84 @@ class SettingsPanel(QWidget):
         card.add_widget(self.trim_pregap_check)
         return card
 
+    def _build_dedup_card(self) -> Card:
+        """一键去重的参数卡片。
+
+        只暴露「阈值三档 + 保留策略」这类**有语义的选择**，隐藏段数/段秒这类纯
+        调参数字（PRD Q6 定稿：普通用户不该看到 0.92 这种数字）。段数与段秒仍
+        保存进 Settings，让高级用户能改 config.json，只是不在界面里摆出来。
+        """
+        card = Card(
+            i18n.tr("dedup_settings_title"),
+            i18n.tr("dedup_settings_hint"),
+            theme.CYAN,
+        )
+
+        self.dedup_preset_combo = QComboBox()
+        # userData 是阈值本身；载入时按数值反查，手改 config.json 的 0.90 也不会丢
+        self.dedup_preset_combo.addItem(i18n.tr("dedup_preset_loose"), 0.88)
+        self.dedup_preset_combo.addItem(i18n.tr("dedup_preset_standard"), 0.92)
+        self.dedup_preset_combo.addItem(i18n.tr("dedup_preset_strict"), 0.96)
+        self.dedup_preset_combo.setToolTip(
+            "宽松会多报候选（每档都要人工看一遍）；严格只报几乎确定的"
+        )
+        self.dedup_preset_combo.currentIndexChanged.connect(self._notify)
+        card.add_form([(i18n.tr("dedup_preset"), self.dedup_preset_combo)])
+
+        self.dedup_keep_combo = QComboBox()
+        self.dedup_keep_combo.addItem(i18n.tr("dedup_rule_quality"), "quality")
+        self.dedup_keep_combo.addItem(i18n.tr("dedup_rule_space"), "space")
+        self.dedup_keep_combo.addItem(i18n.tr("dedup_rule_path"), "path")
+        self.dedup_keep_combo.setToolTip(
+            "组内建议保留哪一个：音质 / 体积小 / 目录浅"
+        )
+        self.dedup_keep_combo.currentIndexChanged.connect(self._notify)
+        card.add_form([(i18n.tr("dedup_keep_rule"), self.dedup_keep_combo)])
+
+        self.dedup_cross_format_check = QCheckBox(i18n.tr("dedup_cross_format"))
+        self.dedup_cross_format_check.toggled.connect(self._notify)
+        card.add_widget(self.dedup_cross_format_check)
+
+        self.dedup_suspect_check = QCheckBox(i18n.tr("dedup_include_suspect"))
+        self.dedup_suspect_check.setToolTip(
+            "「疑似副本」只看文件名是否相近，同专辑的「01 序曲 / 02 序曲」也会被列出，"
+            "默认不显示。打开后它们仍然默认不勾选。"
+        )
+        self.dedup_suspect_check.toggled.connect(self._notify)
+        card.add_widget(self.dedup_suspect_check)
+
+        # 高级参数：默认折叠在一个不起眼的行里，避免干扰
+        self.dedup_segments_spin = QSpinBox()
+        self.dedup_segments_spin.setRange(1, 5)
+        self.dedup_segments_spin.setToolTip(
+            "采样几个片段做指纹；段数越多越稳、越慢。1 段时相似度不再取中位数"
+        )
+        self.dedup_segments_spin.valueChanged.connect(self._notify)
+        self.dedup_seg_seconds_spin = QSpinBox()
+        self.dedup_seg_seconds_spin.setRange(5, 60)
+        self.dedup_seg_seconds_spin.setSuffix(" 秒")
+        self.dedup_seg_seconds_spin.setToolTip("每个片段解码多少秒；越大越稳、越慢")
+        self.dedup_seg_seconds_spin.valueChanged.connect(self._notify)
+        card.add_form(
+            [
+                (i18n.tr("dedup_segments"), self.dedup_segments_spin),
+                (i18n.tr("dedup_seg_seconds"), self.dedup_seg_seconds_spin),
+            ]
+        )
+        return card
+
     def _build_appearance_card(self) -> Card:
+        """字体与外观卡片：界面字体、数据字体、字号三档（实际四档）。
+
+        字体项在 userData 里存 ``choice.id``，显示文本拼了字体分类：用户不知道
+        「思源黑体」是黑体还是宋体，直接标出来省一次试错。
+
+        不含中文字形的字体在 tooltip 里**明说不含中文**并写明回退目标：不说的话
+        用户选了发现中文全变成另一种字体，会以为是 bug。
+
+        字号四档（90/100/110/125）而不是连续滑块：缩放值差 2% 根本看不出来，
+        离散档位反而好选也不会出现奇怪的中间值。
+        """
         card = Card("字体与外观", "随包开源字体", theme.CYAN)
 
         self.ui_font_combo = QComboBox()
@@ -395,6 +552,14 @@ class SettingsPanel(QWidget):
         return card
 
     def _appearance_values(self) -> tuple[str, str, float]:
+        """读出（界面字体 id、数据字体 id、字号）三元组。
+
+        ``currentData()`` 可能是 ``None``（下拉为空或还没载入），三个值各自
+        兜底到默认：任一缺失都不该让整个预览信号失败。
+
+        ``float()`` 外面包 ``try``：userData 是手工放进 QVariant 的，
+        被外部代码改过之后可能是字符串，直接转会抛 ValueError 把预览打断。
+        """
         ui_id = self.ui_font_combo.currentData() or fonts.DEFAULT_UI
         mono_id = self.mono_font_combo.currentData() or fonts.DEFAULT_MONO
         try:
@@ -404,11 +569,17 @@ class SettingsPanel(QWidget):
         return str(ui_id), str(mono_id), scale
 
     def _on_appearance_changed(self, *_) -> None:
+        """字体/字号变化：发即时预览信号，同时标脏。
+
+        ``_loading`` 守卫必须最先判断：``load_from`` 会逐个 ``setCurrentIndex``，
+        每次都会触发本槽，不拦住就会在载入时反复重配字体（肉眼可见的闪烁）。
+        """
         if not self._loading:
             self.appearancePreviewChanged.emit(*self._appearance_values())
             self._notify()
 
     def _build_ui_card(self) -> Card:
+        """界面与清理卡片：关闭行为、清理是否含疑似、是否生成文件夹封面。"""
         card = Card("界面与清理", "", theme.PURPLE)
 
         # 关闭窗口行为：托盘（默认，音乐继续）/ 直接退出（完整清理）
@@ -447,6 +618,27 @@ class SettingsPanel(QWidget):
     # ------------------------------------------------------------ 播放页（v1.6）
 
     def _build_output_card(self) -> Card:
+        """输出设备卡片：后端、设备、三档输出模式、回退策略、能力矩阵、DoP。
+
+        这是全项目最复杂的一张卡片，几个设计决定值得记下来：
+
+        **后端键写英文**（wasapi / directsound / mme / wdmks / asio）且与
+        ``Settings.playback_output_backend`` 严格一致 —— 写中文或枚举名会在
+        存档/读档时对不上，表现为「重启后总是回到 MME」。
+
+        **ASIO 不在构建里时置灰而不是隐藏**：置灰 + tooltip 说明「当前构建不含
+        ASIO」，用户知道「有这个功能但没编进来」；隐藏会让人以为程序不支持 ASIO。
+
+        **三档模式用单选组而不是一个复选框**：独占有两档，严格档还要求整数通路
+        与 DSP 全旁路，「开了独占就能用」是两件事（见独占输出设计文档 §4.1）。
+
+        **``exclusive_check`` 是隐藏的布尔镜像**：v1.6 的调用方与测试都还在用
+        ``setChecked(True)`` 表示选独占，留着它能避免一大片改动，但必须
+        ``setVisible(False)``，否则面板上会出现两套互相打架的独占开关。
+
+        **能力矩阵默认 ``setVisible(False)``**：零出声探测要开流，代价不小，
+        只在用户真的选了独占档时才探一次。
+        """
         card = Card("输出设备", "输出后端与设备", theme.CYAN)
 
         self.device_combo = QComboBox()
@@ -611,6 +803,18 @@ class SettingsPanel(QWidget):
         return card
 
     def _build_buffer_card(self) -> Card:
+        """缓冲与解码卡片：缓冲时长、DSD→PCM 采样率、整数通路、DoP 直出。
+
+        缓冲下限 40 ms 与 ``core.config`` 的注释、引擎侧钳制值三处一致：
+        再深只是变钝，再浅必然欠载爆音。三个地方改动必须同步。
+
+        DSD→PCM 只给 88.2 / 176.4 / 352.8 kHz 三档：这些是 44.1k 家族的整数倍频，
+        DSD64 换过来不需要额外插值；给 48k 家族会让整条链路多一次重采样。
+
+        DoP 开关默认 ``setEnabled(False)``：直出能力取决于「载体率能不能真开出来」，
+        只有引擎侧探测才知道。一个"勾了没效果"的开关比没有开关更糟，
+        点亮由 ``set_dop_available(True)`` 负责。
+        """
         card = Card("缓冲与解码", "延迟与 CPU 的折中", theme.PURPLE)
 
         self.buffer_spin = QSpinBox()
@@ -665,6 +869,7 @@ class SettingsPanel(QWidget):
         return card
 
     def _build_playback_card(self) -> Card:
+        """播放行为卡片：恢复上次队列、播放时自动抓歌词。"""
         card = Card("播放行为", "启动与恢复", theme.OK)
 
         self.restore_session_check = QCheckBox("启动时恢复上次的队列与位置")
@@ -691,6 +896,7 @@ class SettingsPanel(QWidget):
         return card
 
     def _build_library_card(self) -> Card:
+        """曲库卡片：启动自动载入、启用最近播放排序。"""
         card = Card("曲库", "启动时自动载入", theme.ACCENT)
 
         self.autoload_check = QCheckBox("启动时自动载入上次的曲库")
@@ -777,6 +983,11 @@ class SettingsPanel(QWidget):
         self.device_combo.setToolTip(base)
 
     def _current_backend_key(self) -> str:
+        """当前选中的输出后端键（缺省 mme）。
+
+        ``mme`` 作为兜底而不是空串：空串会让引擎拿不到 hostapi 而退回它自己的
+        默认值，与面板上显示的后端不一致。
+        """
         return str(self.backend_combo.currentData() or "mme")
 
     def _on_device_changed(self, _index: int) -> None:
@@ -793,6 +1004,19 @@ class SettingsPanel(QWidget):
         self._notify()
 
     def _on_backend_changed(self, _index: int) -> None:
+        """切换输出后端：换设备表、重算模式约束与 DoP 能力。
+
+        设备表必须跟着换：同一台物理设备在每个 hostapi 下各占一条记录，
+        后端变了设备下拉里还是旧 hostapi 的条目，选中后引擎会拿别人的设备名去开流。
+        主窗口是设备的唯一持有者，这里只发键（``outputDeviceRefreshRequested``）。
+
+        ASIO 走单独分支：它不是「不支持独占」，而是天生只有独占一种语义，
+        所以隐藏三档单选框、换一行说明；而**非 WASAPI 退回共享**是另一回事 ——
+        WASAPI 之外的后端没有真正的独占实现，留着独占档只会让用户勾了却没效果。
+
+        ``_loading`` 里只更新提示文本、不发信号：``load_from`` 期间重建信号会
+        让主窗口在面板还没填完时就去枚举设备，白白多做一遍。
+        """
         key = self._current_backend_key()
         self.backend_hint.setText(i18n.tr(f"dev_hint_{key}"))
         # 后端一变，「WASAPI 多声道设备吃不开 2 声道」这条提示的前提也变了
@@ -1151,9 +1375,18 @@ class SettingsPanel(QWidget):
     # ------------------------------------------------------------ 保存 / 还原
 
     def is_dirty(self) -> bool:
+        """面板是否有未保存的修改（供关闭窗口时的确认框判断）。"""
         return self._dirty
 
     def _set_dirty(self, dirty: bool) -> None:
+        """设置脏标记，并同步保存/还原按钮的可用状态与提示文字。
+
+        ``save_btn`` 用内联 ``opacity:0.55`` 表示禁用态而不是 ``setEnabled(False)``
+        配合 QSS 伪状态：这个按钮的样式在不同主题下被反复覆盖，内联样式表现稳定。
+
+        两个按钮一起动：只亮「保存」不亮「还原」，用户改坏了想退回原值时
+        会发现还原按钮是灰的，只能关掉窗口重开。
+        """
         self._dirty = dirty
         self.save_btn.setEnabled(dirty)
         self.revert_btn.setEnabled(dirty)
@@ -1195,6 +1428,11 @@ class SettingsPanel(QWidget):
 
     @staticmethod
     def _indent(widget: QWidget) -> QWidget:
+        """把控件包一层带左内边距的容器，做出视觉缩进。
+
+        包容器而不是给控件设 ``setContentsMargins``：QCheckBox 这类控件的边距
+        只影响自身绘制，塞进表单布局后会被布局重新对齐，缩进看不出效果。
+        """
         wrapper = QWidget()
         layout = QHBoxLayout(wrapper)
         layout.setContentsMargins(6, 0, 0, 0)
@@ -1203,16 +1441,23 @@ class SettingsPanel(QWidget):
 
     @staticmethod
     def _dim_label(text: str) -> QLabel:
+        """构造次要说明文字（统一 objectName=hint，由 QSS 上弱色）。"""
         label = QLabel(text)
         label.setObjectName("hint")
         return label
 
     def _notify(self, *_) -> None:
+        """任意控件变化 → 标脏 + 广播 settingsChanged。
+
+        ``_loading`` 守卫是这里最关键的：``load_from`` 会触发几十个
+        ``toggled`` / ``currentIndexChanged``，不拦住的话一打开面板就整片标脏。
+        """
         if not self._loading:
             self._set_dirty(True)
             self.settingsChanged.emit()
 
     def _pick_backup_dir(self) -> None:
+        """选择备份目录，选完立刻标脏。"""
         folder = QFileDialog.getExistingDirectory(self, "选择备份目录")
         if folder:
             self.backup_dir_edit.setText(folder)
@@ -1221,6 +1466,18 @@ class SettingsPanel(QWidget):
     # ------------------------------------------------------------ 数据同步
 
     def load_from(self, settings: Settings) -> None:
+        """把 settings 的值灌进全部控件（只读方向，不写回）。
+
+        整个函数包在 ``_loading = True`` 里：这是唯一能压住几十个控件信号的手段，
+        退出时（``finally``）才恢复，中途抛异常也不会把面板永久卡在「载入中」。
+
+        枚举类字段一律 ``findData`` 后 ``max(0, index)``：``findData`` 找不到返回
+        ``-1``，直接 ``setCurrentIndex(-1)`` 会把下拉框清空，用户看到的是空白项。
+
+        ``online_check``（总开关）由 ``online_enabled and not offline_mode`` 合成：
+        两个字段在 Settings 里是分开存的（离线模式是运行时覆盖），
+        但界面上只有一个复选框，必须在这里做合成、在 ``apply_to`` 里做拆解。
+        """
         self._loading = True
         try:
             index = self.conflict_combo.findData(settings.conflict())
@@ -1264,6 +1521,31 @@ class SettingsPanel(QWidget):
                 max(0, self.split_format_combo.findData(settings.cue_split_format or "flac"))
             )
             self.trim_pregap_check.setChecked(settings.cue_split_trim_pregap)
+            # ---- 一键去重：阈值按数值反查档位（手改 config.json 的 0.90 落到「宽松」）----
+            threshold = float(getattr(settings, "dedup_similarity_threshold", 0.92) or 0.92)
+            nearest = min(
+                range(self.dedup_preset_combo.count()),
+                key=lambda i: abs(
+                    float(self.dedup_preset_combo.itemData(i) or 0.0) - threshold
+                ),
+            )
+            self.dedup_preset_combo.setCurrentIndex(max(0, nearest))
+            rule = str(getattr(settings, "dedup_keep_rule", "quality") or "quality")
+            self.dedup_keep_combo.setCurrentIndex(
+                max(0, self.dedup_keep_combo.findData(rule))
+            )
+            self.dedup_cross_format_check.setChecked(
+                bool(getattr(settings, "dedup_cross_format", True))
+            )
+            self.dedup_suspect_check.setChecked(
+                bool(getattr(settings, "dedup_include_suspect", False))
+            )
+            self.dedup_segments_spin.setValue(
+                int(getattr(settings, "dedup_fingerprint_segments", 3) or 3)
+            )
+            self.dedup_seg_seconds_spin.setValue(
+                int(getattr(settings, "dedup_fingerprint_seconds", 20) or 20)
+            )
             self.suspect_check.setChecked(settings.cleanup_include_suspect)
             self.cover_check.setChecked(settings.ensure_folder_cover)
 
@@ -1368,6 +1650,25 @@ class SettingsPanel(QWidget):
 
     def apply_to(self, settings: Settings) -> Settings:
         # ConflictMode / LyricsMode 是 str 枚举，经 Qt userData 往返后退化为字符串
+        """把面板当前值写回 settings（不落盘），返回同一个 settings 对象。
+
+        ``ConflictMode`` / ``LyricsMode`` 是 str 枚举，经 Qt userData 往返后会
+        退化成普通字符串，所以这里统一 ``str(...)`` 再赋值，不做 ``isinstance`` 判断。
+
+        ``online_enabled`` 与 ``offline_mode`` 必须**同时**写：它们是一对镜像，
+        只写一个会出现「联网开着但离线模式也开着」，引擎侧读哪个字段决定行为，
+        两处不一致就是随机失败。
+
+        ``rename_template`` 留空时回落到 ``DEFAULT_TEMPLATE``：空模板会让重命名
+        把所有文件改成空名（脚本层会拦，但拦下来等于功能不可用）。
+
+        ``playback_strict_require_int`` 直接写 True 不读控件：严格独占按设计
+        **必须**走整数通路，这不是用户可选项（见独占输出设计文档 §4.1）。
+
+        ``playback_device_probe_cache`` 每次保存都刷新：探测结果是有时效的
+        （换驱动、插拔设备后失效），存下来只是让下次启动少探一次，
+        不能当成永久真相。
+        """
         settings.conflict_mode = str(self.conflict_combo.currentData())
         settings.fill_album_from_cue = self.cue_check.isChecked()
         settings.match_threshold = float(self.threshold_spin.value())
@@ -1408,6 +1709,16 @@ class SettingsPanel(QWidget):
         settings.min_duration_sec = float(self.min_duration_spin.value())
         settings.cue_split_format = str(self.split_format_combo.currentData() or "flac")
         settings.cue_split_trim_pregap = self.trim_pregap_check.isChecked()
+
+        # ---- 一键去重 ----
+        settings.dedup_similarity_threshold = float(
+            self.dedup_preset_combo.currentData() or 0.92
+        )
+        settings.dedup_keep_rule = str(self.dedup_keep_combo.currentData() or "quality")
+        settings.dedup_cross_format = self.dedup_cross_format_check.isChecked()
+        settings.dedup_include_suspect = self.dedup_suspect_check.isChecked()
+        settings.dedup_fingerprint_segments = int(self.dedup_segments_spin.value())
+        settings.dedup_fingerprint_seconds = int(self.dedup_seg_seconds_spin.value())
 
         settings.cleanup_include_suspect = self.suspect_check.isChecked()
         settings.ensure_folder_cover = self.cover_check.isChecked()
@@ -1454,6 +1765,18 @@ class _WheelGuard(QObject):
     """
 
     def eventFilter(self, obj, event) -> bool:  # noqa: N802 - Qt 命名
+        """拦下滚轮事件并转成外层滚动条的滚动。
+
+        返回 ``True`` 表示事件已消费 —— 控件自身的滚轮行为因此不会发生。
+        这是「滚轮只滚面板」的实现要点：不是禁用控件的滚轮能力，而是把它
+        重定向，控件照常可以点开下拉、拖滑块、键盘步进。
+
+        ``_scroll_area_for`` 返回 ``None`` 时**不消费**事件（``return False``）：
+        有些控件根本不在滚动区里（例如弹出后的下拉列表），此时应当让它
+        按默认行为处理，否则滚轮会彻底失灵。
+
+        一格滚轮按页高 1/8、最少 24 px：跟浏览器手感接近，也不会一格翻过整页。
+        """
         from PySide6.QtCore import QEvent
 
         if event.type() == QEvent.Type.Wheel:
@@ -1471,6 +1794,11 @@ class _WheelGuard(QObject):
 
     @staticmethod
     def _scroll_area_for(widget):
+        """向上遍历父链，找到控件所属的 ``QScrollArea``。
+
+        沿父链找而不是在安装时就记住：参数面板的层级是动态搭出来的，
+        控件可能在安装过滤器之后才被 ``addWidget`` 进滚动区，此时父链还没接上。
+        """
         parent = widget.parentWidget()
         while parent is not None:
             if isinstance(parent, QScrollArea):

@@ -105,10 +105,19 @@ class WatermarkReport:
 
     @property
     def changed(self) -> bool:
+        """是否发生了实际改动（有任一字段被清洗过）。"""
         return bool(self.changed_fields)
 
 
 def compile_patterns(patterns: Iterable[str]) -> list[re.Pattern[str]]:
+    """把用户填的屏蔽词编译成正则；单条非法就跳过。
+
+    ``re.IGNORECASE`` 是刻意开的：站点广告词大小写混写很常见
+    （``WWW.XXX.COM`` / ``www.xxx.com``），区分大小写会漏掉一半。
+
+    逐条 ``except re.error`` 而不是整批失败：用户手填的屏蔽词里出现
+    一个未闭合的括号就整批失效，会让「自定义屏蔽词」功能完全不能用。
+    """
     compiled: list[re.Pattern[str]] = []
     for pattern in patterns:
         try:
@@ -119,6 +128,7 @@ def compile_patterns(patterns: Iterable[str]) -> list[re.Pattern[str]]:
 
 
 def is_watermark(text: str, strong: list[re.Pattern[str]]) -> bool:
+    """判断文本是否命中任一屏蔽词模板。"""
     if not text:
         return False
     return any(p.search(text) for p in strong)
@@ -128,6 +138,11 @@ def _strip_bracket_segments(text: str, segment: list[re.Pattern[str]]) -> str:
     """删除含水印关键词的括号片段，保留其余括号内容。"""
 
     def _replace(match: re.Match[str]) -> str:
+        """把命中的括号段落整体删除（含括号本身）。
+
+        ``return match.group(0)`` 保留原样：命中说明括号内容不是广告，
+        此时要原封不动返回（包括括号），删掉括号会让「(Live)」变成「Live」。
+        """
         inner = match.group(1)
         if any(p.search(inner) for p in segment):
             return ""
@@ -140,6 +155,11 @@ def _strip_bracket_segments(text: str, segment: list[re.Pattern[str]]) -> str:
 
 
 def _strip_tail_suffix(text: str, strong: list[re.Pattern[str]]) -> str:
+    """去掉标题尾部的「- 站点名」式推广后缀。
+
+    先找尾段分隔符、再判断尾段本身是不是广告：只有尾段命中才截断。
+    不做这个二次判断的话，``七里香 - 现场版`` 这种正常标题会被当成广告砍掉。
+    """
     match = _TAIL_SEP.search(text)
     if not match:
         return text

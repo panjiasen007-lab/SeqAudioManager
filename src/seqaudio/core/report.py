@@ -40,6 +40,11 @@ COLUMNS = [
 
 
 def _row(track: Track) -> dict[str, str]:
+    """把一首曲目摊平成「列键 → 文本」的字典（CSV 一行的原始数据）。
+
+    ``notes`` 用 ``" | "`` 拼接：多行备注直接拼进去会让 CSV 里出现裸换行，
+    Excel 打开时行数错乱。
+    """
     info = track.info
     return {
         "name": track.path.name,
@@ -76,6 +81,13 @@ def export_csv(
     *,
     only: Optional[set[TrackStatus]] = None,
 ) -> Path:
+    """导出 CSV 报表，返回实际写入的路径。
+
+    ``encoding="utf-8-sig"``：带 BOM 的 UTF-8 是 Excel 双击打开中文不乱码的
+    唯一可靠方式（``utf-8`` 在简体中文 Windows 上会被按 GBK 解码）。
+
+    ``newline=""`` 交给 csv 模块自己管换行：不加会在 Windows 上产出空行。
+    """
     target = Path(target)
     target.parent.mkdir(parents=True, exist_ok=True)
     rows = [t for t in tracks if only is None or t.status in only]
@@ -88,15 +100,20 @@ def export_csv(
     return target
 
 
-def export_failures(tracks: Iterable[Track], target: Path | str) -> Path:
-    return export_csv(tracks, target, only={TrackStatus.FAILED, TrackStatus.UNSUPPORTED})
-
-
 def default_report_name(prefix: str = "处理报表") -> str:
+    """默认报表文件名（前缀 + 到秒的时间戳）。
+
+    精确到秒：同一批处理里可能连续导出两次，同名会静默覆盖上一份。
+    """
     return f"{prefix}_{time.strftime('%Y%m%d_%H%M%S')}.csv"
 
 
 def summarize(tracks: Iterable[Track]) -> dict[str, int]:
+    """按状态统计曲目数量（``{状态文本: 数量}``）。
+
+    键用状态的显示文本而不是枚举名：这些数字直接喂给状态栏与统计卡，
+    省掉一层映射；代价是改了状态文案就要同步改读取方，因此状态文本视为稳定契约。
+    """
     stats: dict[str, int] = {}
     for track in tracks:
         key = track.status.value
@@ -116,6 +133,11 @@ class RunSummary:
 
     @classmethod
     def of(cls, tracks: list[Track], elapsed: float = 0.0) -> "RunSummary":
+        """从曲目列表汇总一次运行的统计（按状态计数）。
+
+        ``elapsed`` 由调用方传入而不是在这里掐表：耗时要覆盖整个批处理
+        （含准备与收尾），在这里取时间只能量到汇总这一瞬间。
+        """
         s = cls(total=len(tracks), elapsed_sec=elapsed)
         for t in tracks:
             if t.status is TrackStatus.DONE:
@@ -131,6 +153,11 @@ class RunSummary:
         return s
 
     def text(self) -> str:
+        """一行可读的汇总文案（共 N 首：完成/失败/待确认/跳过/不支持）。
+
+        顺序按「用户关心的优先级」排列，完成在最前；「不支持」放最后，
+        它是预期情况而不是错误。
+        """
         return (
             f"共 {self.total} 首：完成 {self.done}，失败 {self.failed}，"
             f"待确认 {self.review}，跳过 {self.skipped}，不支持 {self.unsupported}"

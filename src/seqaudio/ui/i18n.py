@@ -37,6 +37,33 @@ _current = "zh_CN"
 # 键 -> 各语言译文。缺某个语言时回退到简体中文，保证任何语言下都不出现空白。
 _TRANSLATIONS: dict[str, dict[str, str]] = {
     # 工具栏
+    # 八列功能区的小标题。它们只有 2~4 个字，是用户扫视功能的锚点 ——
+    # 比按钮文字更早被读到，所以要选最"口语"的分类词，不要用"操作"/"工具"这种空词。
+    "action_col_import": {"zh_CN": "导入", "zh_TW": "匯入", "en": "Import", "ja": "読み込み",
+                          "ko": "가져오기", "ru": "Импорт", "fr": "Importer", "de": "Import"},
+    # 沿用「导入」的词根：这两列都是对"列表本身"动手，不碰磁盘文件
+    "action_col_list": {"zh_CN": "列表", "zh_TW": "清單", "en": "List", "ja": "リスト",
+                        "ko": "목록", "ru": "Список", "fr": "Liste", "de": "Liste"},
+    # 播放列表单独成列：它是"长期资产"（可反复载入），与一次性增删不同类
+    "action_col_playlist": {"zh_CN": "歌单", "zh_TW": "歌單", "en": "Playlist", "ja": "プレイリスト",
+                            "ko": "재생목록", "ru": "Плейлист", "fr": "Playlist", "de": "Playlist"},
+    "action_col_process": {"zh_CN": "处理", "zh_TW": "處理", "en": "Process", "ja": "処理",
+                           "ko": "처리", "ru": "Обработка", "fr": "Traitement", "de": "Verarbeiten"},
+    "action_col_write": {"zh_CN": "写入", "zh_TW": "寫入", "en": "Write", "ja": "書き込み",
+                         "ko": "쓰기", "ru": "Запись", "fr": "Écriture", "de": "Schreiben"},
+    "action_col_check": {"zh_CN": "检查", "zh_TW": "檢查", "en": "Inspect", "ja": "検査",
+                         "ko": "검사", "ru": "Проверка", "fr": "Inspection", "de": "Prüfen"},
+    # 危险操作独占一列：标题用「清理」而不是「危险」—— 用户扫视时看到的是动作，
+    # 不是风险等级；风险由按钮的 danger 描边和二次确认承担。
+    "action_col_danger": {"zh_CN": "清理", "zh_TW": "清理", "en": "Cleanup", "ja": "クリーン",
+                          "ko": "정리", "ru": "Очистка", "fr": "Nettoyage", "de": "Bereinigen"},
+    "action_col_view": {"zh_CN": "视图", "zh_TW": "檢視", "en": "View", "ja": "表示",
+                        "ko": "보기", "ru": "Вид", "fr": "Affichage", "de": "Ansicht"},
+    # 「删除选中」原先直接把中文当 key 传进 _button()，而词条表里没有它 ——
+    # 结果 8 种语言的界面上都印着中文「删除选中」。补词条即可，不必改调用点。
+    "delete_selected": {"zh_CN": "删除选中", "zh_TW": "刪除選取", "en": "Delete Selected",
+                        "ja": "選択を削除", "ko": "선택 삭제", "ru": "Удалить выбранное",
+                        "fr": "Supprimer la sélection", "de": "Auswahl löschen"},
     "add_files": {"zh_CN": "添加文件", "zh_TW": "加入檔案", "en": "Add Files", "ja": "ファイル追加",
                   "ko": "파일 추가", "ru": "Добавить файлы", "fr": "Ajouter des fichiers", "de": "Dateien hinzufügen"},
     "add_folder": {"zh_CN": "添加文件夹", "zh_TW": "加入資料夾", "en": "Add Folder", "ja": "フォルダー追加",
@@ -356,21 +383,432 @@ for _row in _PLAYBACK_ROWS:
     _TRANSLATIONS[_row[0]] = dict(zip(LOCALE_NAMES, _row[1:]))
 
 
+# ---------------------------------------------------------------- 一键去重（v1.9）
+#
+# 与 _PLAYBACK_ROWS 同一套路：一条 = 键 + 八语言，漏一列会被 zip 截断而不是
+# 悄悄少一个语言。这些词条**不是**为了"翻得漂亮"，而是因为去重对话框里的每一句
+# 都在描述风险（默认只进回收站、每组至少留一个、彻底删除不可恢复），用户看不懂
+# 就会误操作。
+_DEDUP_ROWS: tuple[tuple[str, ...], ...] = (
+    ("dedup", "一键去重", "一鍵去重", "Find Duplicates", "重複を検出",
+     "중복 찾기", "Поиск дубликатов", "Doublons", "Duplikate finden"),
+    ("dedup_hint", "默认只移入回收站，可随时还原；每组至少保留 1 个文件。",
+     "預設只移至回收站，可隨時還原；每組至少保留 1 個檔案。",
+     "Files go to the Recycle Bin by default and can be restored; at least one file per group is kept.",
+     "既定ではごみ箱に移すだけで元に戻せます。各グループに最低 1 ファイルは残ります。",
+     "기본적으로 휴지통으로 이동하며 언제든 복원할 수 있습니다. 그룹마다 최소 1개 파일은 남습니다.",
+     "По умолчанию файлы перемещаются в корзину и могут быть восстановлены; в каждой группе остаётся минимум один файл.",
+     "Les fichiers vont à la corbeille par défaut et sont restaurables ; au moins un fichier par groupe est conservé.",
+     "Dateien gehen standardmäßig in den Papierkorb und sind wiederherstellbar; pro Gruppe bleibt mindestens eine Datei."),
+    ("dedup_tip_recycle", "按音频内容指纹找出重复歌曲，默认只移入回收站",
+     "依音訊內容指紋找出重複歌曲，預設只移至回收站",
+     "Finds duplicate songs by audio fingerprint; only moves them to the Recycle Bin by default",
+     "音声指紋で重複曲を検出します。既定ではごみ箱に移すだけです",
+     "오디오 지문으로 중복 곡을 찾습니다. 기본적으로 휴지통으로만 이동합니다",
+     "Находит дубликаты по звуковому отпечатку; по умолчанию только в корзину",
+     "Trouve les doublons par empreinte audio ; envoi à la corbeille uniquement par défaut",
+     "Findet Duplikate per Audio-Fingerprint; verschiebt sie standardmäßig nur in den Papierkorb"),
+    ("dedup_phase_build", "阶段 1/4 · 构建比较节点", "階段 1/4 · 建立比較節點",
+     "Step 1/4 · Building comparison nodes", "ステップ 1/4 · 比較ノードの構築",
+     "단계 1/4 · 비교 노드 생성", "Этап 1/4 · Построение узлов сравнения",
+     "Étape 1/4 · Construction des nœuds", "Schritt 1/4 · Vergleichsknoten aufbauen"),
+    ("dedup_phase_hash", "阶段 2/4 · 字节抽样哈希", "階段 2/4 · 位元組抽樣雜湊",
+     "Step 2/4 · Byte sample hashing", "ステップ 2/4 · バイト標本ハッシュ",
+     "단계 2/4 · 바이트 샘플 해시", "Этап 2/4 · Хеширование выборки байтов",
+     "Étape 2/4 · Hachage d’échantillons", "Schritt 2/4 · Byte-Stichproben-Hash"),
+    ("dedup_phase_fingerprint", "阶段 3/4 · 内容指纹", "階段 3/4 · 內容指紋",
+     "Step 3/4 · Content fingerprint", "ステップ 3/4 · 内容指紋",
+     "단계 3/4 · 콘텐츠 지문", "Этап 3/4 · Отпечаток содержимого",
+     "Étape 3/4 · Empreinte du contenu", "Schritt 3/4 · Inhalts-Fingerprint"),
+    ("dedup_phase_meta", "阶段 4/4 · 标签与文件名", "階段 4/4 · 標籤與檔名",
+     "Step 4/4 · Tags and file names", "ステップ 4/4 · タグとファイル名",
+     "단계 4/4 · 태그와 파일명", "Этап 4/4 · Теги и имена файлов",
+     "Étape 4/4 · Tags et noms de fichiers", "Schritt 4/4 · Tags und Dateinamen"),
+    ("dedup_progress", "阶段 {phase} · {done}/{total} · 已发现 {groups} 组",
+     "階段 {phase} · {done}/{total} · 已發現 {groups} 組",
+     "Step {phase} · {done}/{total} · {groups} groups found",
+     "ステップ {phase} · {done}/{total} · {groups} グループ検出",
+     "단계 {phase} · {done}/{total} · {groups}개 그룹 발견",
+     "Этап {phase} · {done}/{total} · найдено групп: {groups}",
+     "Étape {phase} · {done}/{total} · {groups} groupes trouvés",
+     "Schritt {phase} · {done}/{total} · {groups} Gruppen gefunden"),
+    ("dedup_tier_d1", "完全相同", "完全相同", "Identical", "完全一致",
+     "완전 동일", "Идентичные", "Identiques", "Identisch"),
+    ("dedup_tier_d2", "同源", "同源", "Same recording", "同一音源",
+     "동일 음원", "Тот же исходник", "Même enregistrement", "Gleiche Aufnahme"),
+    ("dedup_tier_d3", "疑似同曲", "疑似同曲", "Likely same song", "同一曲の疑い",
+     "같은 곡 의심", "Вероятно та же песня", "Même morceau probable", "Wahrscheinlich gleicher Titel"),
+    ("dedup_tier_d4", "疑似副本", "疑似副本", "Likely copy", "コピーの疑い",
+     "복사본 의심", "Вероятно копия", "Copie probable", "Wahrscheinlich Kopie"),
+    ("dedup_keep", "保留", "保留", "Keep", "保持", "유지", "Оставить", "Garder", "Behalten"),
+    ("dedup_process", "处理", "處理", "Process", "処理", "처리", "Обработать", "Traiter", "Verarbeiten"),
+    ("dedup_audition", "试听 10 秒", "試聽 10 秒", "Preview 10 s", "10 秒試聴",
+     "10초 미리듣기", "Прослушать 10 с", "Écouter 10 s", "10 s anhören"),
+    ("dedup_locate", "定位", "定位", "Locate", "場所を開く", "위치 열기",
+     "Показать в папке", "Localiser", "Im Ordner zeigen"),
+    ("dedup_locate_failed", "无法打开文件所在位置", "無法開啟檔案所在位置",
+     "Could not open the file location", "ファイルの場所を開けません",
+     "파일 위치를 열 수 없습니다", "Не удалось открыть папку с файлом",
+     "Impossible d'ouvrir l'emplacement", "Dateipfad konnte nicht geöffnet werden"),
+    ("dedup_spectrum", "频谱", "頻譜", "Spectrum", "スペクトル", "스펙트럼",
+     "Спектр", "Spectre", "Spektrum"),
+    ("dedup_set_keep", "设为保留", "設為保留", "Set as keeper", "保持対象にする",
+     "유지 항목으로 지정", "Сделать основным", "Définir comme conservé", "Als Keeper setzen"),
+    ("dedup_keep_all", "全部设为保留", "全部設為保留", "Keep all in group", "すべて保持",
+     "모두 유지", "Оставить все", "Tout garder", "Alle behalten"),
+    ("dedup_filter_strong", "仅看强判", "僅看強判", "Strong only", "確実のみ",
+     "확실한 것만", "Только надёжные", "Sûrs seulement", "Nur sichere"),
+    ("dedup_filter_all", "全部", "全部", "All", "すべて", "전체", "Все", "Tous", "Alle"),
+    ("dedup_select_strong", "勾选全部强判组", "勾選全部強判組", "Select all strong groups",
+     "確実なグループをすべて選択", "확실한 그룹 모두 선택",
+     "Отметить все надёжные группы", "Sélectionner les groupes sûrs", "Alle sicheren Gruppen wählen"),
+    ("dedup_clear_checks", "清空勾选", "清空勾選", "Clear checks", "選択を解除",
+     "선택 해제", "Снять отметки", "Tout décocher", "Auswahl aufheben"),
+    ("dedup_execute", "执行清理", "執行清理", "Clean up", "整理を実行",
+     "정리 실행", "Очистить", "Nettoyer", "Aufräumen"),
+    ("dedup_mode_title", "处理方式", "處理方式", "Action", "処理方法",
+     "처리 방식", "Способ обработки", "Mode de traitement", "Vorgehensweise"),
+    ("dedup_mode_recycle", "移入回收站（推荐）—— 可在资源管理器「回收站」中还原",
+     "移至回收站（建議）—— 可在檔案總管「回收站」中還原",
+     "Move to Recycle Bin (recommended) — restorable from Explorer",
+     "ごみ箱に移動（推奨）—— エクスプローラーのごみ箱から復元できます",
+     "휴지통으로 이동(권장) — 탐색기 휴지통에서 복원할 수 있습니다",
+     "В корзину (рекомендуется) — восстанавливается из Проводника",
+     "Vers la corbeille (recommandé) — restaurable depuis l’Explorateur",
+     "In den Papierkorb (empfohlen) — im Explorer wiederherstellbar"),
+    ("dedup_mode_quarantine", "移入软件隔离区 —— 可在「隔离区」窗口里一键还原",
+     "移至軟體隔離區 —— 可在「隔離區」視窗一鍵還原",
+     "Move to the app quarantine — restore in one click from the Quarantine window",
+     "アプリの隔離領域へ移動 —— 「隔離領域」画面から一括復元できます",
+     "앱 격리 구역으로 이동 — 격리 구역 창에서 한 번에 복원합니다",
+     "В карантин приложения — восстановление одним щелчком в окне «Карантин»",
+     "Vers la quarantaine de l’app — restauration en un clic",
+     "In die App-Quarantäne — mit einem Klick wiederherstellbar"),
+    ("dedup_mode_delete", "彻底删除 —— 不经过回收站，无法恢复",
+     "徹底刪除 —— 不經回收站，無法復原",
+     "Delete permanently — bypasses the Recycle Bin, cannot be undone",
+     "完全削除 —— ごみ箱を経由せず、復元できません",
+     "완전 삭제 — 휴지통을 거치지 않으며 복원할 수 없습니다",
+     "Удалить навсегда — минуя корзину, без восстановления",
+     "Supprimer définitivement — sans corbeille, irréversible",
+     "Endgültig löschen — am Papierkorb vorbei, nicht wiederherstellbar"),
+    ("dedup_confirm_delete", "我确认这些文件确实不需要了，并且理解彻底删除无法恢复",
+     "我確認這些檔案確實不需要了，並理解徹底刪除無法復原",
+     "I confirm these files are no longer needed and that permanent deletion cannot be undone",
+     "これらのファイルが不要であり、完全削除が復元できないことを理解しました",
+     "이 파일들이 더 이상 필요 없으며 완전 삭제는 복원할 수 없음을 확인합니다",
+     "Подтверждаю, что эти файлы не нужны и удаление необратимо",
+     "Je confirme que ces fichiers sont inutiles et que la suppression est irréversible",
+     "Ich bestätige, dass diese Dateien nicht mehr benötigt werden und Löschen endgültig ist"),
+    ("dedup_companion_hint", "同名的 .lrc / .cue / .log / .txt 会跟随音频一起处理，避免留下孤儿文件。",
+     "同名的 .lrc / .cue / .log / .txt 會跟隨音訊一起處理，避免留下孤兒檔案。",
+     "Companion .lrc / .cue / .log / .txt files are handled together with the audio.",
+     "同名の .lrc / .cue / .log / .txt も一緒に処理し、孤立ファイルを残しません。",
+     "같은 이름의 .lrc / .cue / .log / .txt 파일도 함께 처리합니다.",
+     "Одноимённые .lrc / .cue / .log / .txt обрабатываются вместе с аудио.",
+     "Les fichiers .lrc / .cue / .log / .txt associés suivent l’audio.",
+     "Gleichnamige .lrc / .cue / .log / .txt werden mitbehandelt."),
+    ("dedup_must_keep_one", "每组必须至少保留一个文件", "每組必須至少保留一個檔案",
+     "Each group must keep at least one file", "各グループに最低 1 ファイル必要です",
+     "그룹마다 최소 1개 파일을 남겨야 합니다", "В каждой группе должен остаться хотя бы один файл",
+     "Chaque groupe doit conserver au moins un fichier",
+     "Jede Gruppe muss mindestens eine Datei behalten"),
+    ("dedup_result_summary", "去重完成：成功 {ok} / 失败 {failed} / 释放 {size}",
+     "去重完成：成功 {ok} / 失敗 {failed} / 釋放 {size}",
+     "Deduplication finished: {ok} done / {failed} failed / {size} freed",
+     "重複整理が完了：成功 {ok} / 失敗 {failed} / 解放 {size}",
+     "중복 정리 완료: 성공 {ok} / 실패 {failed} / 확보 {size}",
+     "Дедупликация завершена: успешно {ok} / ошибок {failed} / освобождено {size}",
+     "Dédoublonnage terminé : {ok} réussis / {failed} échecs / {size} libérés",
+     "Duplikate bereinigt: {ok} erledigt / {failed} fehlgeschlagen / {size} frei"),
+    ("dedup_export", "导出清单…", "匯出清單…", "Export list…", "リストを書き出す…",
+     "목록 내보내기…", "Экспорт списка…", "Exporter la liste…", "Liste exportieren…"),
+    ("dedup_open_quarantine", "打开隔离区", "開啟隔離區", "Open quarantine",
+     "隔離領域を開く", "격리 구역 열기", "Открыть карантин", "Ouvrir la quarantaine",
+     "Quarantäne öffnen"),
+    ("dedup_cancelled", "扫描未完成", "掃描未完成", "Scan incomplete", "スキャン未完了",
+     "스캔 미완료", "Сканирование не завершено", "Analyse incomplète", "Scan unvollständig"),
+    ("dedup_need_ffmpeg", "内容指纹需要 ffmpeg 解码。当前未找到 ffmpeg，只能按标签与文件名判定。",
+     "內容指紋需要 ffmpeg 解碼。目前找不到 ffmpeg，只能依標籤與檔名判定。",
+     "Content fingerprints need ffmpeg. It was not found, so only tags and file names are compared.",
+     "内容指紋には ffmpeg が必要です。見つからないため、タグとファイル名のみで判定します。",
+     "콘텐츠 지문에는 ffmpeg가 필요합니다. 찾을 수 없어 태그와 파일명만 비교합니다.",
+     "Для отпечатков нужен ffmpeg. Он не найден — сравниваются только теги и имена файлов.",
+     "Les empreintes nécessitent ffmpeg. Introuvable : seuls les tags et noms sont comparés.",
+     "Für Fingerprints wird ffmpeg benötigt. Nicht gefunden – nur Tags und Dateinamen werden verglichen."),
+    ("dedup_fallback_meta_only", "已降级为标签/文件名判定（未找到 ffmpeg）",
+     "已降級為標籤/檔名判定（找不到 ffmpeg）",
+     "Degraded to tag/file-name matching (ffmpeg not found)",
+     "タグ／ファイル名判定に縮退しました（ffmpeg 未検出）",
+     "태그/파일명 판정으로 축소되었습니다(ffmpeg 없음)",
+     "Сравнение только по тегам и именам (ffmpeg не найден)",
+     "Réduit aux tags et noms de fichiers (ffmpeg introuvable)",
+     "Auf Tags/Dateinamen reduziert (ffmpeg nicht gefunden)"),
+    ("dedup_no_player", "播放通道未就绪，无法试听", "播放通道未就緒，無法試聽",
+     "The player is not ready, cannot preview", "プレイヤーが未準備のため試聴できません",
+     "플레이어가 준비되지 않아 미리들을 수 없습니다",
+     "Плеер не готов, прослушивание недоступно",
+     "Lecteur non prêt, écoute impossible", "Player nicht bereit, Vorschau nicht möglich"),
+    ("dedup_nothing_selected", "没有勾选任何要处理的文件", "沒有勾選任何要處理的檔案",
+     "No files selected for processing", "処理対象が選択されていません",
+     "처리할 파일이 선택되지 않았습니다", "Не выбрано ни одного файла",
+     "Aucun fichier sélectionné", "Keine Dateien ausgewählt"),
+    ("dedup_groups", "分组列表", "分組清單", "Groups", "グループ一覧",
+     "그룹 목록", "Группы", "Groupes", "Gruppen"),
+    ("dedup_col_group", "组 / 档位", "組 / 檔位", "Group / tier", "グループ / 種別",
+     "그룹 / 등급", "Группа / класс", "Groupe / niveau", "Gruppe / Stufe"),
+    ("dedup_col_reclaim", "可释放", "可釋放", "Reclaimable", "解放可能", "확보 가능",
+     "Освобождается", "Récupérable", "Freigebbar"),
+    ("dedup_col_process", "处理", "處理", "Process", "処理", "처리", "Обработать",
+     "Traiter", "Verarbeiten"),
+    ("dedup_col_keep", "保留", "保留", "Keep", "保持", "유지", "Оставить", "Garder", "Behalten"),
+    ("dedup_col_name", "文件名", "檔名", "File name", "ファイル名", "파일명",
+     "Имя файла", "Nom du fichier", "Dateiname"),
+    ("dedup_col_tier", "档位", "檔位", "Tier", "種別", "등급", "Класс", "Niveau", "Stufe"),
+    ("dedup_col_evidence", "判定依据", "判定依據", "Evidence", "判定根拠", "판정 근거",
+     "Обоснование", "Justification", "Begründung"),
+    ("dedup_col_conf", "置信度", "可信度", "Conf.", "信頼度", "신뢰도", "Достоверн.",
+     "Confiance", "Konfidenz"),
+    ("dedup_col_format", "格式", "格式", "Format", "形式", "형식", "Формат", "Format", "Format"),
+    ("dedup_col_spec", "规格", "規格", "Spec", "スペック", "규격", "Характеристики",
+     "Spécifications", "Spezifikation"),
+    ("dedup_col_size", "大小", "大小", "Size", "サイズ", "크기", "Размер", "Taille", "Größe"),
+    ("dedup_col_duration", "时长", "時長", "Length", "長さ", "길이", "Длительность",
+     "Durée", "Länge"),
+    ("dedup_col_tags", "标签完整度", "標籤完整度", "Tag fill", "タグ充実度", "태그 충실도",
+     "Заполненность тегов", "Remplissage des tags", "Tag-Füllstand"),
+    ("dedup_col_path", "路径", "路徑", "Folder", "フォルダー", "폴더", "Папка",
+     "Dossier", "Ordner"),
+    ("dedup_col_mtime", "修改时间", "修改時間", "Modified", "更新日時", "수정 시각",
+     "Изменён", "Modifié", "Geändert"),
+    # ---- 设置面板 ----
+    ("dedup_settings_title", "一键去重", "一鍵去重", "Find duplicates", "重複検出",
+     "중복 찾기", "Поиск дубликатов", "Trouver les doublons", "Duplikate finden"),
+    ("dedup_settings_hint", "三档预设，普通用户不必关心具体数字", "三檔預設，一般使用者不必在意具體數字",
+     "Three presets; no need to tune raw numbers", "3 段階プリセット。数値を気にする必要はありません",
+     "세 가지 프리셋. 숫자를 직접 만질 필요는 없습니다",
+     "Три пресета — вникать в числа не нужно",
+     "Trois préréglages ; inutile de régler les nombres",
+     "Drei Voreinstellungen; Zahlen müssen Sie nicht kennen"),
+    ("dedup_preset", "相似度阈值", "相似度閾值", "Similarity threshold", "類似度しきい値",
+     "유사도 임계값", "Порог схожести", "Seuil de similarité", "Ähnlichkeitsschwelle"),
+    ("dedup_preset_loose", "宽松（更多候选，需人工复核）", "寬鬆（更多候選，需人工複核）",
+     "Loose (more candidates, review them)", "緩め（候補が多いので要確認）",
+     "느슨함(후보가 많아 직접 확인 필요)", "Мягкий (больше кандидатов, проверяйте)",
+     "Souple (plus de candidats, à vérifier)", "Locker (mehr Kandidaten, prüfen)"),
+    ("dedup_preset_standard", "标准（推荐）", "標準（建議）", "Standard (recommended)",
+     "標準（推奨）", "표준(권장)", "Стандартный (рекомендуется)", "Standard (recommandé)",
+     "Standard (empfohlen)"),
+    ("dedup_preset_strict", "严格（只报几乎确定的）", "嚴格（只報幾乎確定的）",
+     "Strict (near-certain only)", "厳格（ほぼ確実なもののみ）",
+     "엄격(거의 확실한 것만)", "Строгий (почти наверняка)",
+     "Strict (quasi certain)", "Streng (fast sicher)"),
+    ("dedup_keep_rule", "保留策略", "保留策略", "Keep policy", "保持ポリシー",
+     "유지 정책", "Политика сохранения", "Politique de conservation", "Behalten-Strategie"),
+    ("dedup_rule_quality", "音质优先（无损 → 高规格 → 高码率）",
+     "音質優先（無損 → 高規格 → 高碼率）",
+     "Quality first (lossless → higher spec → higher bitrate)",
+     "音質優先（ロスレス → 高スペック → 高ビットレート）",
+     "음질 우선(무손실 → 고규격 → 고비트레이트)",
+     "Сначала качество (lossless → выше спец. → выше битрейт)",
+     "Qualité d’abord (lossless → spec. → débit)",
+     "Qualität zuerst (lossless → höhere Spez. → höhere Bitrate)"),
+    ("dedup_rule_space", "空间优先（优先保留体积小的）", "空間優先（優先保留體積小的）",
+     "Space first (keep the smaller file)", "容量優先（小さいファイルを残す）",
+     "공간 우선(작은 파일 유지)", "Сначала место (оставить файл меньше)",
+     "Espace d’abord (garder le plus petit)", "Speicher zuerst (kleinere Datei behalten)"),
+    ("dedup_rule_path", "路径优先（优先保留目录更浅的）", "路徑優先（優先保留目錄較淺的）",
+     "Path first (keep the shallower folder)", "パス優先（浅い階層を残す）",
+     "경로 우선(얕은 폴더 유지)", "Сначала путь (оставить более короткий)",
+     "Chemin d’abord (garder le plus court)", "Pfad zuerst (flachere Ebene behalten)"),
+    ("dedup_cross_format", "跨格式比较（FLAC 与由它转出的 MP3 视为同源）",
+     "跨格式比較（FLAC 與由它轉出的 MP3 視為同源）",
+     "Compare across formats (FLAC and its MP3 are the same recording)",
+     "形式をまたいで比較（FLAC とそこから作った MP3 を同一音源とみなす）",
+     "형식 간 비교(FLAC과 변환 MP3를 같은 음원으로 봄)",
+     "Сравнивать разные форматы (FLAC и его MP3 — один исходник)",
+     "Comparer les formats (FLAC et son MP3 = même enregistrement)",
+     "Formate vergleichen (FLAC und dessen MP3 = gleiche Aufnahme)"),
+    ("dedup_include_suspect", "显示「疑似副本」（文件名相近，误报较多）",
+     "顯示「疑似副本」（檔名相近，誤報較多）",
+     "Show likely copies (similar file names, more false positives)",
+     "「コピーの疑い」を表示（ファイル名が近いだけ。誤検出多め）",
+     "‘복사본 의심’ 표시(파일명이 비슷할 뿐, 오탐 많음)",
+     "Показывать «вероятные копии» (похожие имена, больше ложных срабатываний)",
+     "Afficher les copies probables (noms proches, plus de faux positifs)",
+     "„Wahrscheinliche Kopien“ zeigen (ähnliche Namen, mehr Fehlalarme)"),
+    ("dedup_segments", "采样段数", "取樣段數", "Sample segments", "サンプル区間数",
+     "샘플 구간 수", "Сегментов выборки", "Segments d’échantillon", "Stichproben-Segmente"),
+    ("dedup_seg_seconds", "每段秒数", "每段秒數", "Seconds per segment", "1 区間の秒数",
+     "구간당 초", "Секунд на сегмент", "Secondes par segment", "Sekunden pro Segment"),
+    # ---- 去重主流程的提示文案（原先硬编码在 main_window，切语言时不会跟着变）
+    ("dedup_no_tracks", "曲库为空，请先添加音频文件或文件夹。", "曲庫為空，請先加入音訊檔案或資料夾。",
+     "The library is empty. Add audio files or folders first.",
+     "ライブラリが空です。先に音声ファイルかフォルダを追加してください。",
+     "라이브러리가 비어 있습니다. 먼저 오디오 파일이나 폴더를 추가하세요.",
+     "Библиотека пуста. Сначала добавьте аудиофайлы или папки.",
+     "Bibliothèque vide. Ajoutez d’abord des fichiers ou dossiers audio.",
+     "Bibliothek ist leer. Zuerst Audiodateien oder Ordner hinzufügen."),
+    ("dedup_busy", "{tasks} 仍在运行，请等它结束再进行去重扫描。",
+     "{tasks} 仍在執行，請等它結束再進行去重掃描。",
+     "{tasks} is still running. Wait for it to finish before scanning for duplicates.",
+     "{tasks} が実行中です。終わってから重複スキャンを開始してください。",
+     "{tasks} 실행 중입니다. 끝난 뒤 중복 검사를 시작하세요.",
+     "{tasks} ещё выполняется. Дождитесь завершения, затем запустите поиск дубликатов.",
+     "{tasks} est en cours. Attendez la fin avant de lancer l’analyse.",
+     "{tasks} läuft noch. Erst danach nach Duplikaten suchen."),
+    ("dedup_scan_started", "开始去重扫描：{count} 条曲目{degraded}",
+     "開始去重掃描：{count} 條曲目{degraded}",
+     "Duplicate scan started: {count} tracks{degraded}",
+     "重複スキャン開始：{count} 曲{degraded}",
+     "중복 검사 시작: {count}곡{degraded}",
+     "Поиск дубликатов начат: {count} треков{degraded}",
+     "Analyse des doublons lancée : {count} pistes{degraded}",
+     "Duplikat-Scan gestartet: {count} Titel{degraded}"),
+    ("dedup_scan_started_degraded", "（未找到 ffmpeg，仅按标签/文件名判定）",
+     "（找不到 ffmpeg，僅依標籤/檔名判定）",
+     " (ffmpeg not found, tags/file names only)",
+     "（ffmpeg 未検出、タグ／ファイル名のみ）",
+     " (ffmpeg 없음, 태그/파일명만)",
+     " (ffmpeg не найден, только теги и имена)",
+     " (ffmpeg introuvable, tags et noms seulement)",
+     " (ffmpeg nicht gefunden, nur Tags und Namen)"),
+    ("dedup_scan_done", "去重扫描完成：{count} 组，{scanned} 个比较对象，耗时 {elapsed}",
+     "去重掃描完成：{count} 組，{scanned} 個比較物件，耗時 {elapsed}",
+     "Scan finished: {count} groups, {scanned} items compared, {elapsed}",
+     "スキャン完了：{count} グループ、比較 {scanned} 件、所要 {elapsed}",
+     "검사 완료: {count}개 그룹, 비교 {scanned}건, 소요 {elapsed}",
+     "Сканирование завершено: групп {count}, сравнено {scanned}, за {elapsed}",
+     "Analyse terminée : {count} groupes, {scanned} éléments comparés, {elapsed}",
+     "Scan fertig: {count} Gruppen, {scanned} verglichen, {elapsed}"),
+    ("dedup_none_found", "没有发现重复文件。", "沒有發現重複檔案。",
+     "No duplicates found.", "重複ファイルは見つかりませんでした。",
+     "중복 파일을 찾지 못했습니다.", "Дубликаты не найдены.",
+     "Aucun doublon trouvé.", "Keine Duplikate gefunden."),
+    ("dedup_zero_groups", "{name}：0 组", "{name}：0 組", "{name}: 0 groups",
+     "{name}：0 グループ", "{name}: 0개 그룹", "{name}: групп 0",
+     "{name} : 0 groupe", "{name}: 0 Gruppen"),
+    ("dedup_failed", "去重扫描失败：{message}", "去重掃描失敗：{message}",
+     "Duplicate scan failed: {message}", "重複スキャン失敗：{message}",
+     "중복 검사 실패: {message}", "Ошибка поиска дубликатов: {message}",
+     "Échec de l’analyse des doublons : {message}", "Duplikat-Scan fehlgeschlagen: {message}"),
+    ("dedup_summary_saved", "清单已保存：{path}", "清單已儲存：{path}", "List saved: {path}",
+     "リストを保存しました：{path}", "목록 저장됨: {path}", "Список сохранён: {path}",
+     "Liste enregistrée : {path}", "Liste gespeichert: {path}"),
+    ("dedup_summary_label", "清单：{path}", "清單：{path}", "List: {path}", "リスト：{path}",
+     "목록: {path}", "Список: {path}", "Liste : {path}", "Liste: {path}"),
+    ("dedup_busy_title", "请稍候", "請稍候", "Please wait", "しばらくお待ちください",
+     "잠시만 기다려 주세요", "Подождите", "Veuillez patienter", "Bitte warten"),
+    ("dedup_no_tracks_title", "没有曲目", "沒有曲目", "No tracks", "曲がありません",
+     "곡 없음", "Нет треков", "Aucune piste", "Keine Titel"),
+    ("dedup_stop_playing", "检测到待清理文件正在播放，已先停止播放",
+     "偵測到待清理檔案正在播放，已先停止播放",
+     "A file to be cleaned was playing; playback stopped first.",
+     "整理対象のファイルを再生中だったため、先に停止しました。",
+     "정리할 파일이 재생 중이어서 먼저 재생을 멈췄습니다.",
+     "Файл на очистку воспроизводился — воспроизведение остановлено.",
+     "Un fichier à nettoyer était en lecture ; lecture arrêtée.",
+     "Eine zu bereinigende Datei lief; Wiedergabe zuerst gestoppt."),
+    ("dedup_deleted_count", "已彻底删除 {count} 个文件", "已徹底刪除 {count} 個檔案",
+     "Permanently deleted {count} files", "{count} 件を完全削除しました",
+     "{count}개 파일을 완전히 삭제했습니다", "Удалено безвозвратно: {count}",
+     "{count} fichiers supprimés définitivement", "{count} Dateien endgültig gelöscht"),
+    ("dedup_quarantined", "已隔离 {count} 个文件到 {path}，可在「隔离区管理」中还原",
+     "已隔離 {count} 個檔案到 {path}，可在「隔離區管理」中還原",
+     "Quarantined {count} files to {path}; restore them from Quarantine.",
+     "{count} 件を {path} に隔離しました。「隔離領域」から復元できます。",
+     "{count}개 파일을 {path}에 격리했습니다. 격리 구역에서 복원할 수 있습니다.",
+     "Перемещено в карантин {count} файлов → {path}. Восстановить можно в «Карантине».",
+     "{count} fichiers mis en quarantaine dans {path} ; restauration possible.",
+     "{count} Dateien nach {path} verschoben; Wiederherstellung über Quarantäne."),
+    ("dedup_recycled", "已移入回收站 {count} 个文件（可在资源管理器还原）",
+     "已移入回收筒 {count} 個檔案（可在檔案總管還原）",
+     "Moved {count} files to the Recycle Bin (restore from Explorer)",
+     "{count} 件をごみ箱へ移動しました（エクスプローラーで復元可能）",
+     "{count}개 파일을 휴지통으로 이동했습니다(탐색기에서 복원 가능)",
+     "Перемещено в корзину: {count} (восстановление через Проводник)",
+     "{count} fichiers déplacés à la corbeille (restauration via l’Explorateur)",
+     "{count} Dateien in den Papierkorb verschoben (über Explorer wiederherstellbar)"),
+    ("dedup_recycle_unavailable", "回收站不可用（{error}），改用隔离区",
+     "回收筒不可用（{error}），改用隔離區",
+     "Recycle Bin unavailable ({error}); using quarantine instead",
+     "ごみ箱が使えません（{error}）。隔離領域を使用します",
+     "휴지통을 사용할 수 없습니다({error}). 격리 구역을 사용합니다",
+     "Корзина недоступна ({error}); используется карантин",
+     "Corbeille indisponible ({error}) ; quarantaine utilisée",
+     "Papierkorb nicht verfügbar ({error}); Quarantäne wird genutzt"),
+    ("dedup_quarantined_fallback", "已隔离 {count} 个文件（可还原）",
+     "已隔離 {count} 個檔案（可還原）", "Quarantined {count} files (restorable)",
+     "{count} 件を隔離しました（復元可能）", "{count}개 파일 격리됨(복원 가능)",
+     "Перемещено в карантин: {count} (восстановимо)",
+     "{count} fichiers en quarantaine (restaurables)",
+     "{count} Dateien in Quarantäne (wiederherstellbar)"),
+    ("dedup_export_failed", "导出清单失败：{message}", "匯出清單失敗：{message}",
+     "Failed to export the list: {message}", "リストの書き出しに失敗：{message}",
+     "목록 내보내기 실패: {message}", "Не удалось экспортировать список: {message}",
+     "Échec de l’export de la liste : {message}", "Liste exportieren fehlgeschlagen: {message}"),
+    ("dedup_open_list_failed", "打开清单失败：{message}", "開啟清單失敗：{message}",
+     "Failed to open the list: {message}", "リストを開けません：{message}",
+     "목록 열기 실패: {message}", "Не удалось открыть список: {message}",
+     "Échec de l’ouverture de la liste : {message}", "Liste öffnen fehlgeschlagen: {message}"),
+    # ---- 选择校验错误（core 返回中文，UI 逐条本地化：core 不该知道界面语言）
+    ("dedup_err_keep_one", "第 {gid} 组必须至少保留一个文件", "第 {gid} 組必須至少保留一個檔案",
+     "Group {gid} must keep at least one file", "グループ {gid} は最低 1 ファイル残してください",
+     "{gid}번 그룹은 최소 1개 파일을 남겨야 합니다",
+     "В группе {gid} должен остаться хотя бы один файл",
+     "Le groupe {gid} doit conserver au moins un fichier",
+     "Gruppe {gid} muss mindestens eine Datei behalten"),
+    ("dedup_err_no_keeper", "第 {gid} 组没有指定保留项", "第 {gid} 組沒有指定保留項",
+     "Group {gid} has no keeper", "グループ {gid} に保持対象がありません",
+     "{gid}번 그룹에 유지 항목이 없습니다", "В группе {gid} не выбран основной файл",
+     "Aucun fichier conservé pour le groupe {gid}",
+     "Gruppe {gid} hat keine Datei zum Behalten"),
+    ("dedup_err_keeper_selected", "第 {gid} 组的保留项不能被处理", "第 {gid} 組的保留項不能被處理",
+     "The keeper of group {gid} cannot be processed",
+     "グループ {gid} の保持対象は処理できません",
+     "{gid}번 그룹의 유지 항목은 처리할 수 없습니다",
+     "Основной файл группы {gid} нельзя обрабатывать",
+     "Le fichier conservé du groupe {gid} ne peut pas être traité",
+     "Die Datei zum Behalten in Gruppe {gid} darf nicht verarbeitet werden"),
+    ("dedup_err_duplicate_entry", "第 {gid} 组存在同一文件的重复条目",
+     "第 {gid} 組存在同一檔案的重复條目",
+     "Group {gid} contains the same file twice", "グループ {gid} に同じファイルが重複しています",
+     "{gid}번 그룹에 같은 파일이 중복되어 있습니다",
+     "В группе {gid} один и тот же файл встречается дважды",
+     "Le groupe {gid} contient deux fois le même fichier",
+     "Gruppe {gid} enthält dieselbe Datei doppelt"),
+)
+
+for _row in _DEDUP_ROWS:
+    _TRANSLATIONS[_row[0]] = dict(zip(LOCALE_NAMES, _row[1:]))
+
+
 
 # ---------------------------------------------------------------- 接口
 
 
 def set_locale(locale: str) -> None:
+    """切换当前语言；非法语言码静默忽略。
+
+    不抛异常也不回落：调用方（菜单、设置、命令行）各自可能传入未知值，
+    静默保留上一个有效语言比让启动流程崩掉更合适。
+    """
     global _current
     if locale in LOCALE_NAMES:
         _current = locale
 
 
 def current() -> str:
+    """当前语言码（如 ``zh_CN`` / ``en``）。"""
     return _current
 
 
 def locale_names() -> dict[str, str]:
+    """语言码 → 显示名的副本。
+
+    返回副本而不是原字典：调用方（菜单构建）会遍历它，直接给内部字典
+    会让外部无意间的修改污染全局语言表。
+    """
     return dict(LOCALE_NAMES)
 
 
@@ -403,6 +841,11 @@ def tr_verdict(verdict: str) -> str:
 
 
 def tr_theme(name: str) -> str:
+    """主题名 → 当前语言译文（键形如 ``theme:dark``）。
+
+    主题名是英文标识（dark / light / glass…），翻译表里用前缀区分，
+    避免与普通词条重名。
+    """
     return tr(f"theme:{name}")
 
 
@@ -550,6 +993,14 @@ def _template_index() -> dict[str | None, list[tuple[re.Pattern, str]]]:
 
 
 def _match_template(text: str) -> tuple[str, dict[str, str]] | None:
+    """把一段文本匹配到「中文模板 → 译文」的索引项。
+
+    先按首字符查桶、再查 ``None`` 桶：绝大多数文案首字符不同，按首字符
+    分桶能把几百条模板的线性扫描降到几次比较；``None`` 桶放那些无法确定
+    首字符的模板（以变量开头），作兜底。
+
+    返回 ``(源模板, 命名组)``：命名组用于把模板里的变量原样替换回译文。
+    """
     index = _template_index()
     for bucket in (index.get(text[0]), index.get(None)):
         if not bucket:
@@ -652,6 +1103,14 @@ def install_localizer(app) -> None:
 
     class _Localizer(QObject):
         def eventFilter(self, obj, event):  # noqa: N802
+            """自动翻译新弹出的窗口（Show 事件时做一次语言本地化）。
+
+            靠这个过滤器而不是在每个对话框里手写 ``localize_tree``：新增对话框时
+            很容易忘记加那行调用，而漏掉的后果是「主界面英文、弹窗中文」的混排。
+
+            只处理 ``isWindow()`` 的顶层控件：子控件会在父窗口本地化时被一起处理，
+            重复遍历纯属浪费。
+            """
             if (
                 event.type() == QEvent.Show
                 and isinstance(obj, QWidget)
@@ -703,6 +1162,12 @@ def localize_tree(root) -> None:
         return left + translated + right
 
     def apply_text(obj, getter, setter) -> None:
+        """读取控件文本、翻译、有变化才写回。
+
+        ``except (AttributeError, RuntimeError)``：控件可能已经在 ``deleteLater``
+        之后被销毁，此时 setter 抛 ``RuntimeError``（"wrapped C/C++ object has
+        been deleted"）。翻译是尽力而为的遍历，不能因为一个死控件中断整棵树。
+        """
         try:
             current = getter()
             translated = translate(current)
@@ -775,11 +1240,6 @@ def localize_tree(root) -> None:
         for action in menu.actions():
             apply_text(action, action.text, action.setText)
             apply_text(action, action.toolTip, action.setToolTip)
-
-
-def _localize_message_box(box) -> None:
-    """兼容旧入口：消息框的标准按钮本地化。"""
-    _localize_standard_buttons(box)
 
 
 def _localize_standard_buttons(container) -> None:

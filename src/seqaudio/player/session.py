@@ -35,6 +35,13 @@ SCHEMA_VERSION = 1
 
 
 def _utc_now_text() -> str:
+    """带本地时区偏移的 ISO 时间戳（精确到秒）。
+
+    ``astimezone()`` 把 UTC 转成本地时区并带上偏移量：用户看会话文件时
+    能直接对上自己机器的时间，同时保留时区信息便于跨时区排查。
+
+    ``timespec="seconds"``：会话不需要毫秒精度，短一点的文件更好读。
+    """
     return datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
 
 
@@ -78,6 +85,14 @@ class PlaybackSession:
     # ------------------------------------------------------------ 序列化
 
     def to_dict(self) -> dict[str, Any]:
+        """序列化成可 JSON 化的字典（写盘用）。
+
+        ``saved_at`` 缺失时现补一个时间戳：会话可能是「恢复失败后重新保存」的
+        产物，没时间戳的文件在排障时无法判断是哪个版本写的。
+
+        ``version`` 必须写进去：读档时要靠它决定走哪套迁移逻辑，
+        不带版本号的会话文件只能靠猜字段。
+        """
         return {
             "version": int(self.version),
             "saved_at": self.saved_at or _utc_now_text(),
@@ -217,6 +232,11 @@ class PlaybackSession:
         ]
 
     def is_empty(self) -> bool:
+        """会话是否为空（没有队列可恢复）。
+
+        用它而不是直接 ``len(session.tracks) == 0``：空会话还可能是「有队列
+        但长度为 0」与「根本没存过」两种情况，判空入口集中在这里便于以后扩展。
+        """
         return not self.tracks
 
 

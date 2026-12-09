@@ -13,7 +13,6 @@ import os
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Optional
 
 from .model import Track
 
@@ -78,6 +77,11 @@ class RenamePlanItem:
 
     @property
     def changed(self) -> bool:
+        """这一项是否真的会产生改名（且计划本身可执行）。
+
+        ``ok`` 与 ``old != new`` 缺一不可：不可执行项（目标已存在、路径非法）
+        就算新旧不同也不能算「待处理」，否则预览列表里会出现一批点不动的行。
+        """
         return self.ok and self.old_path != self.new_path
 
 
@@ -89,10 +93,12 @@ class RenamePlan:
 
     @property
     def pending(self) -> list[RenamePlanItem]:
+        """待执行的重命名项（新旧路径确实不同）。"""
         return [i for i in self.items if i.changed]
 
     @property
     def blocked(self) -> list[RenamePlanItem]:
+        """被拦下的项（目标文件已存在、路径非法等）。"""
         return [i for i in self.items if not i.ok]
 
 
@@ -100,6 +106,15 @@ class RenamePlan:
 
 
 def _field_value(track: Track, key: str) -> str:
+    """按字段名取重命名模板要用的值（带合理的回退）。
+
+    ``artist`` 回退到 ``albumartist``、``title`` 回退到文件名主干：
+    模板里写了 ``{歌名}`` 而文件没有标题标签时，回退到文件名远比留空好 ——
+    留空会生成 ``01 - .flac`` 这种互相覆盖的名字。
+
+    ``track`` / ``disc`` 只取 ``/`` 前的一段：标签常写成 ``3/12``，
+    整段带进文件名会得到 ``03.of.12`` 这种没法看的结果。
+    """
     tags = track.working
     info = track.info
     mapping = {
@@ -152,6 +167,15 @@ def unknown_fields(template: str) -> list[str]:
 def render_name(template: str, track: Track) -> str:
     """渲染模板为相对路径（可能含子目录）。"""
     def _replace(match: re.Match[str]) -> str:
+        """把模板里的 ``{字段}`` / ``{字段:格式}`` 替换成实际值。
+
+        取不到值的字段替换成空串而不是保留原样：保留 ``{year}`` 会让文件名
+        里出现花括号（Windows 合法但极难看），而空串配合模板里的分隔符
+        最多留下一个多余空格。
+
+        ``spec`` 里含 ``d`` 时先转 int：``format("03", "02d")`` 会抛异常，
+        而 ``{曲目:02d}`` 是最常用的写法之一。
+        """
         raw_key, spec = match.group(1).strip(), match.group(2)
         key = ALIASES.get(raw_key.lower(), ALIASES.get(raw_key, ""))
         if not key:

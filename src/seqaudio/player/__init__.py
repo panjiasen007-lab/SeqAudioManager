@@ -88,6 +88,11 @@ def __getattr__(name: str) -> Any:
 
 
 def __dir__() -> list[str]:
+    """``dir(player)`` 的结果：真实全局名 + 全部惰性导出的名字。
+
+    必须合并 ``_LAZY_EXPORTS``：惰性导入的符号在模块 ``__dict__`` 里不存在，
+    不补进 ``__dir__`` 的话 IDE 补全与 ``from player import *`` 都会漏掉它们。
+    """
     return sorted(set(globals()) | set(_LAZY_EXPORTS))
 
 

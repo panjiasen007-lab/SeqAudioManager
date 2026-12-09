@@ -39,6 +39,14 @@ def _download(client: HttpClient, url: str) -> tuple[Optional[bytes], str]:
 
 
 def deezer_artist_photo(client: HttpClient, artist: str) -> tuple[Optional[bytes], str]:
+    """从 Deezer 搜歌手照片（返回字节与 MIME）。
+
+    ``q`` 用「歌手名」而不是精确 id：Deezer 的 search 接口按名字查最简单，
+    歌手名的歧义交给后续的相似度过滤。
+
+    ``attempts=2`` 比封面下载多一次：这是整批里唯一为「整张专辑找兜底图」
+    的请求，失败会让一整批曲目没有封面，值得多试一次。
+    """
     if not artist.strip():
         return None, ""
     try:
@@ -67,6 +75,11 @@ def deezer_artist_photo(client: HttpClient, artist: str) -> tuple[Optional[bytes
 
 
 def netmusic_artist_photo(client: HttpClient, artist: str) -> tuple[Optional[bytes], str]:
+    """从网易云搜歌手照片（``type=100`` 表示歌手）。
+
+    ``type=100`` 是网易云的固定魔法值（1 单曲 / 10 专辑 / 100 歌手 / 1000 歌单），
+    写错会搜到歌而不是人，然后拿一张专辑封面当歌手照。
+    """
     if not artist.strip():
         return None, ""
     try:

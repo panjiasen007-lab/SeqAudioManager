@@ -45,6 +45,11 @@ def _frame_to_ms(text: str) -> int:
 
 
 def _unquote(text: str) -> str:
+    """去掉 CUE 字段两端的一对双引号（没有引号则原样返回）。
+
+    只剥一层且要求首尾都是引号：CUE 里出现过 ``FILE "a "b".wav" WAVE``
+    这种嵌套引号的文件名，无条件 ``strip('"')`` 会把内容也削掉。
+    """
     text = text.strip()
     if len(text) >= 2 and text[0] == '"' and text[-1] == '"':
         return text[1:-1]
@@ -52,6 +57,14 @@ def _unquote(text: str) -> str:
 
 
 def parse_cue(path: Path | str) -> CueSheet:
+    """解析 CUE 文本，返回 ``CueSheet``（含编码信息与警告列表）。
+
+    ``read_bytes`` + ``decode_cue_bytes`` 而不是 ``read_text``：CUE 这个格式
+    几乎没有统一的编码，GBK / Shift-JIS / UTF-16 都真实存在，必须自己嗅探。
+
+    非 UTF-8 时往 ``warnings`` 里记一条而不是拒绝解析：转码后的内容大体正确，
+    用户需要的是「能导入 + 知道可能有个别乱码」，而不是一个打不开的文件。
+    """
     path = Path(path)
     raw = path.read_bytes()
     text, encoding = decode_cue_bytes(raw)
@@ -175,10 +188,6 @@ def fill_durations(sheet: CueSheet, total_seconds: float) -> None:
     for i, track in enumerate(sheet.tracks[:-1]):
         if track.end_ms <= track.start_ms:
             track.end_ms = sheet.tracks[i + 1].start_ms
-
-
-def track_titles(sheet: CueSheet) -> list[str]:
-    return [t.title or f"Track {t.number:02d}" for t in sheet.tracks]
 
 
 def to_tags_for_album(sheet: CueSheet):

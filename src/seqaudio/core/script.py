@@ -47,6 +47,11 @@ def to_simplified(text: str) -> str:
 
 
 def has_traditional(text: str) -> bool:
+    """文本里是否含繁体字（用「转简体后是否变化」判断）。
+
+    用转换结果比对而不是维护一张繁体字表：OpenCC 的词表比手写表全得多，
+    而且能处理「一简对多繁」这类只有词组上下文才能判准的情况。
+    """
     return bool(text) and to_simplified(text) != text
 
 

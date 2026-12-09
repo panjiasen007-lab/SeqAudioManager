@@ -5,7 +5,7 @@
 2. 字体恰好 8 款，资产一一对应，被删 id 回退不崩。
 3. 预览 label 零残留，SettingsPanel 构建正常。
 4. 迷你条转盘：存在、播放旋转、暂停缓停、hideEvent 停表。
-5. 版本号三处一致 1.8.2。
+5. 版本号三处一致。
 6. devices.py 依赖方向：不 import UI / 引擎。
 
 运行：``PYTHONPATH=src python -m pytest tests/test_v182_qa.py -q``
@@ -423,7 +423,8 @@ class QaSpinCover(unittest.TestCase):
 
 
 class QaVersion182(unittest.TestCase):
-    def test_three_places_say_1_8_2(self) -> None:
+    def test_three_places_agree(self) -> None:
+        """三处版本号一致（期望值取包内 ``__version__``，守的是不漂移）。"""
         import seqaudio
 
         spec = importlib.util.spec_from_file_location(
@@ -434,10 +435,10 @@ class QaVersion182(unittest.TestCase):
         with open(ROOT / "pyproject.toml", "rb") as handle:
             pyproject = tomllib.load(handle)
 
-        self.assertEqual(seqaudio.__version__, "1.8.2")
-        self.assertEqual(meta.VERSION, "1.8.2")
-        self.assertEqual(meta.PAYLOAD, "音序管家-v1.8.2-x86-x64.7z")
-        self.assertEqual(pyproject["project"]["version"], "1.8.2")
+        expected = seqaudio.__version__
+        self.assertEqual(meta.VERSION, expected)
+        self.assertEqual(meta.PAYLOAD, f"音序管家-v{expected}-x86-x64.7z")
+        self.assertEqual(pyproject["project"]["version"], expected)
 
 
 if __name__ == "__main__":

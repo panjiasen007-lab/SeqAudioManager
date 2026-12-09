@@ -73,6 +73,14 @@ def draw_glyph(painter: QPainter, key: str, rect: QRectF, color: QColor) -> None
     x, y, w, h = rect.x(), rect.y(), rect.width(), rect.height()
 
     def tri(points: list[tuple[float, float]]) -> None:
+        """在 ``rect`` 内按归一化坐标画一个实心三角（0~1 的相对位置）。
+
+        坐标写成相对值而不是像素：图标要在 16px 到 40px 的按钮上通用，
+        绝对值在缩放后会变形。
+
+        画完立刻把 brush 复位成 ``NoBrush``：``tri`` 是内嵌回调，后面还要继续
+        描边画其他元素，带着实心 brush 会把后续的线全变成粗块。
+        """
         painter.setPen(Qt.NoPen)
         painter.setBrush(color)
         painter.drawPolygon(
@@ -266,6 +274,18 @@ class IconButton(QPushButton):
         text: str = "",
         parent: Optional[QWidget] = None,
     ) -> None:
+        """构造一个自绘矢量图标按钮。
+
+        ``setFlat(True)`` + 只留下 ``text`` 供无障碍使用：QSS 的按钮背景与自绘
+        圆角会打架（QSS 的 border-radius 不裁顶层窗口，也不裁自绘内容），
+        所以外观全部交给 ``paintEvent``，Qt 的按钮样式只保留点击语义。
+
+        ``WA_Hover`` 必须显式打开：自绘按钮默认收不到 ``enterEvent``/``leaveEvent``，
+        不设这个属性的话悬停高亮永远不会出现。
+
+        尺寸用 ``setFixedSize``：图标按钮在工具栏里必须严格等高，按 sizeHint
+        自适应会让同一行的按钮高矮不齐。
+        """
         super().__init__(text, parent)
         self.icon_key = str(icon_key)
         self._accent = bool(accent)
@@ -300,24 +320,40 @@ class IconButton(QPushButton):
         self.update()
 
     def is_emphasized(self) -> bool:
+        """是否处于「强调」状态（正在播放的按钮用它做视觉反馈）。"""
         return self._emphasized
 
     # ------------------------------------------------------------ 事件
 
     def sizeHint(self):  # noqa: N802 - Qt 命名
+        """固定尺寸即尺寸提示：图标按钮不该被布局拉伸。"""
         return self.size()
 
     def enterEvent(self, event) -> None:  # noqa: N802
+        """悬停进入：置位并重绘。
+
+        ``WA_Hover`` 只保证事件能送到，不会自动触发重绘 —— 自绘控件必须自己
+        ``update()``，这是自绘按钮最常见的「悬停没反应」原因。
+        """
         self._hovered = True
         self.update()
         super().enterEvent(event)
 
     def leaveEvent(self, event) -> None:  # noqa: N802
+        """悬停离开：清位并重绘（同上，必须手动 update）。"""
         self._hovered = False
         self.update()
         super().leaveEvent(event)
 
     def changeEvent(self, event) -> None:  # noqa: N802
+        """状态变化（可用性/焦点/父窗口启用态）时重绘。
+
+        启用态改变会改变图标与背景配色，但这些变化不会自动触发 ``paintEvent``；
+        不在这里补一次 ``update()``，禁用后按钮会保持上一个配色直到别的原因重绘。
+
+        ``super().changeEvent(event)`` 必须先调：基类要处理 ``StyleChange``
+        等事件，漏掉会让按钮在换主题后不刷新。
+        """
         super().changeEvent(event)
         # 可用性变化会导致配色变化，必须重绘（QSS 圆角不参与，但颜色参与）
         self.update()
@@ -325,6 +361,15 @@ class IconButton(QPushButton):
     # ------------------------------------------------------------ 绘制
 
     def paintEvent(self, _event) -> None:  # noqa: N802 - Qt 命名
+        """自绘按钮：铺底（玻璃/强调）+ 画图标。
+
+        ``side`` 取宽高较小值并按它算矩形：按钮被布局拉成非正方形时，
+        按 side 画能保证图标仍是正圆/正三角而不是被拉伸变形。
+
+        强调态与玻璃态走两套 ``_paint_*_body``：强调态是实心主色底，
+        玻璃态是半透明 + 细描边，两者的按下/悬停明度变化规律不同，
+        合在一个函数里只会变成一堆 if。
+        """
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing, True)
         side = float(min(self.width(), self.height()))

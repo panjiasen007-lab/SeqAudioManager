@@ -65,6 +65,11 @@ def similarity_strict(a: str, b: str) -> float:
 
 
 def _is_ascii(text: str) -> bool:
+    """是否全部为 ASCII 字符（用于决定要不要走兼容编码分支）。
+
+    空串返回 ``True``：没有非 ASCII 字符需要处理，这与「全是 ASCII」
+    在编码决策上是同一件事。
+    """
     return all(ord(ch) < 128 for ch in (text or ""))
 
 

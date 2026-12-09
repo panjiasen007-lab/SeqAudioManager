@@ -19,6 +19,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -1249,9 +1250,12 @@ class TestPackagedSmoke(unittest.TestCase):
         command = [str(PACKAGED_EXE), "--audio-smoke", str(self.source), f"--mode={mode}"]
         if self.device:
             command.append(f"--device={self.device}")
+        # 发布版对无头路由加了闸：冻结环境需显式声明（app._headless_allowed）。
+        # 这条用例就是合法调用方，在自己的环境里声明一次。
+        env = dict(os.environ, SEQAUDIO_ALLOW_SELFTEST="1")
         proc = subprocess.run(
             command,
-            capture_output=True, timeout=240,
+            capture_output=True, timeout=240, env=env,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         self.assertEqual(proc.returncode, 0,

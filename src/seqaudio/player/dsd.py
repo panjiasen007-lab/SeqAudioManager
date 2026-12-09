@@ -254,10 +254,18 @@ class DsdFormat:
 
     @property
     def dop_label(self) -> str:
+        """DoP 载体率的展示名（``DoP @176400 Hz``）。
+
+        直接转 ``dop_label_for(dsd_rate)`` 而不是在这里拼字符串：这个文案同时出现在 ``to_dict`` 的缓存、播放条的格式行、以及日志里，一处定义才能保证三处永远一致。
+        """
         return dop_label_for(self.dsd_rate)
 
     @property
     def dsd_label(self) -> str:
+        """DSD 倍率展示名（``DSD64`` / ``DSD128``…）。
+
+        与 ``dop_label`` 分开：前者描述**源文件**的规格（用户买的是什么），后者描述**输出链路**的载体规格（实际灌给 DAC 的是什么）。界面上要同时显示这两个值才能解释「为什么我的 DSD128 只显示 352800 Hz」。
+        """
         return dsd_label_for(self.dsd_rate)
 
     @property
@@ -267,6 +275,12 @@ class DsdFormat:
 
     @property
     def bytes_per_channel(self) -> int:
+        """每声道占用的字节数（``data_bytes / channels``）。
+
+        ``channels <= 0`` 时返回 0：畸形文件头可能写出 0 声道，不判就会 ``ZeroDivisionError`` —— 而探测阶段抛异常会让整个文件被判为「无法解析」，比返回 0 被下游当「空文件」处理更糟。
+
+        这是**估算值**：DSF 的块结构与 DFF 的交错方式不同，两者都会让「总字节 / 声道数」与实际位流长度略有出入，所以只用于日志与进度估算，不用来算精确偏移（那要走 ``byte_offset``）。
+        """
         if self.channels <= 0:
             return 0
         return self.data_bytes // self.channels
@@ -302,6 +316,12 @@ class DsdFormat:
         return frames * 2 * max(1, self.channels)
 
     def to_dict(self) -> dict[str, Any]:
+        """导出成可 JSON 序列化的 dict（用于缓存与诊断日志）。
+
+        ``duration_sec`` 保留 3 位小数：原始值是毫秒级精度的浮点，不打圆会让缓存文件里出现 ``2698.0399999999997`` 这种噪声。
+
+        ``dop_rate`` / ``dop_label`` / ``dsd_label`` 都**存下来**而不是让读取方按需再算：这几个 property 是纯函数，但把它们落进 dict 后，看一份缓存就能独立判断「这个文件会被当什么规格播」，不需要同时拿到源码里的换算表。
+        """
         return {
             "path": str(self.path),
             "container": self.container,
@@ -335,6 +355,12 @@ class DopPacker:
     """
 
     def __init__(self, channels: int = DEFAULT_CHANNELS, lsb_first: bool = True) -> None:
+        """建一个 DoP 打包器（相位从 0 开始）。
+
+        ``max(1, int(channels or DEFAULT_CHANNELS))`` 三重兜底：``None`` / 0 / 负数都归到默认声道数。打包器是个纯转换器，它没有能力判断「声道数对不对」，遇到非法输入时用一个安全的默认值继续跑，比抛异常让整条解码链停摆要好。
+
+        ``_phase`` 是**跨调用**的状态（见类文档），构造时归零，之后的连续性由 ``pack()`` 维护、由 ``reset()`` 手动打断。
+        """
         self._channels = max(1, int(channels or DEFAULT_CHANNELS))
         self._lsb_first = bool(lsb_first)
         self._phase = 0
@@ -343,10 +369,20 @@ class DopPacker:
 
     @property
     def channels(self) -> int:
+        """打包声道数（只读）。
+
+        提供 property 而不是把 ``_channels`` 直接暴露：``channels`` 参与每帧字节数的计算，外部若能改会在运行期改变帧布局，而接收端已经按旧布局对齐了。
+        """
         return self._channels
 
     @property
     def lsb_first(self) -> bool:
+        """源位流的字节序是否 LSB first（DSF 是，DFF 不是）。
+
+        只读的理由同 ``channels``：这个标志决定每 2 字节怎么拼成一帧，运行期改动会让已经发出的一半帧和新帧错位。
+
+        它是**源格式**的属性，不是输出格式的属性 —— DoP 本身的帧序是固定的（0x05/0xFA 交替），这个标志只影响如何从源字节里取出那段 payload。
+        """
         return self._lsb_first
 
     @property
@@ -737,6 +773,14 @@ class DsdSource:
         *,
         prober: Optional[Callable[[Path], DsdFormat]] = None,
     ) -> None:
+        """建 DSD 解码源（此时**不**打开文件、不读头部）。
+
+        ``prober`` 是测试注入口：塞一个假 ``probe_dsd`` 后，整套读块/对齐/喂环形缓冲的逻辑可以完全不碰真实 DSD 文件 —— DSD 样本文件又大又难造，靠注入假头部才能在单测里覆盖边界。
+
+        ``ring=None`` 意味着**拉模式**：不主动往环形缓冲推，由调用方自己 ``read_block``。这是为测试与命令行工具留的第二条路径 —— 有了它，解码逻辑可以不依赖播放引擎单独验证。
+
+        两个回调（``on_error`` / ``on_eof``）都在**读线程**里被调用，这一点写在类文档里但不在这里校验：实现方若在里面碰 Qt 控件会崩，但那种错误没法在构造期检测出来。
+        """
         self.spec = spec
         self.ring = ring
         self._prober = prober or probe_dsd
@@ -1134,6 +1178,12 @@ class DsdSource:
             time.sleep(FEED_STALL_SLEEP_SEC)
 
     def _report_error(self, message: str) -> None:
+        """上报一个解码错误（日志 + 回调）。
+
+        顺序是先 ``log.error`` 再回调：日志永远会留下，而回调可能因为界面已关闭而被丢弃。排查线上问题时日志是唯一可靠的凭据。
+
+        ``except BaseException`` 而不是 ``except Exception``：回调里若抛 ``KeyboardInterrupt`` / ``SystemExit``，在这个读线程里也没有任何合理的处理方式 —— 一并吞掉并记日志，比让读线程静默死掉（环形缓冲随即枯竭、整场静音）要好。
+        """
         log.error("%s", message)
         if self._on_error is None:
             return
@@ -1149,10 +1199,26 @@ class DsdSource:
         self._gate.clear()
 
     def resume_feeding(self) -> None:
-        """恢复向环形缓冲喂数据。"""
+        """恢复向环形缓冲喂数据。
+
+        只是一次 ``Event.set()``，不阻塞、不等待：本方法可能由 UI 线程的
+        「继续播放」按钮直接调用，若它去等读线程真正恢复，界面就会卡一下。
+
+        与 ``pause_feeding`` 成对：暂停时只停喂数据、**不停止解码器**。
+        这样恢复时不需要重新打开文件、重新探测头部、重新 seek 到原位置 ——
+        暂停/继续在听感上必须是瞬时的。
+        """
         self._gate.set()
 
     def __repr__(self) -> str:  # pragma: no cover - 日志/调试
+        """调试用的单行描述（``<DsdSource DFF DSD64 176400 Hz 2ch>``）。
+
+        未启动时走另一条分支显示文件名 + 「未启动」：``_fmt`` 为 ``None`` 说明头部还没探测，此时强行取 ``container`` / ``dop_rate`` 会 ``AttributeError``。
+
+        ``getattr(self.spec, 'path', '')`` 用 ``getattr`` 取：测试里注入的假 spec 可能没有 ``path`` 字段，而 ``__repr__`` 抛异常会让人在调试时连对象都打印不出来。
+
+        ``# pragma: no cover``：这条分支只服务日志与交互式调试，不纳入覆盖率统计。
+        """
         fmt = self._fmt
         if fmt is None:
             return f"<DsdSource {Path(getattr(self.spec, 'path', '')).name} 未启动>"

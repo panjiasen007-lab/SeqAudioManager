@@ -41,14 +41,21 @@ class LyricsResult:
 
     @property
     def text(self) -> str:
+        """歌词正文：优先带时间轴的 ``synced``，没有才用纯文本。"""
         return self.synced or self.plain
 
     @property
     def is_synced(self) -> bool:
+        """是否带时间轴（决定界面上能不能做逐行高亮跟随）。"""
         return bool(self.synced)
 
 
 def _to_result(payload: dict[str, Any]) -> Optional[LyricsResult]:
+    """把 LRCLIB 的响应体转成 ``LyricsResult``；两种歌词都没有时返回 ``None``。
+
+    ``synced`` 与 ``plain`` 都保留：同一首歌可能只有纯文本，界面在
+    「能跟唱」与「至少能看」之间要能退化，只留一种会丢掉这个能力。
+    """
     if not payload:
         return None
     synced = (payload.get("syncedLyrics") or "").strip()
@@ -113,6 +120,14 @@ def search_lyrics(
     *,
     limit: int = 5,
 ) -> Optional[LyricsResult]:
+    """按歌名/歌手/时长检索歌词（GET 精确匹配优先，失败再 search）。
+
+    ``BREAKER.allow()`` 是熔断器前置检查：这个接口在连续失败后会被封 IP，
+    熔断比「每次重试都失败」对用户更友好（批量处理时能省下几百次超时等待）。
+
+    ``duration`` 参与排序而不是检索：LRCLIB 的检索按文本，时长用来在
+    多个同名结果里挑正确的那一版。
+    """
     query = f"{title} {artist}".strip()
     if not query or not BREAKER.allow():
         return None
@@ -131,6 +146,15 @@ def search_lyrics(
         return None
 
     def rank(item: LyricsResult) -> tuple[int, int, float]:
+        """候选排序键：带时间轴 > 标题精确命中 > 时长更接近。
+
+        返回元组而不是单一分数：三项的优先级是严格顺序关系（先要有时间轴，
+        再要求标题对，最后才比时长），加权求和会让「时长极接近但标题错了」
+        的候选压过正确项。
+
+        ``-delta`` 取负：``sorted`` 是升序，时长差越小越该排前面。
+        无时长信息时给 99 而不是 0，避免「缺数据」被当成「完美匹配」。
+        """
         synced = 1 if item.is_synced else 0
         title_hit = 1 if item.matched_title.strip().lower() == title.strip().lower() else 0
         delta = abs(item.duration - duration) if (duration and item.duration) else 99

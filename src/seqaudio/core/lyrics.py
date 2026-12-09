@@ -103,19 +103,23 @@ def is_synced(text: str) -> bool:
 
 
 def count_timed_lines(text: str) -> int:
+    """统计带时间戳的歌词行数（用于判断是不是真的 LRC）。
+
+    用于区分「有时间轴可跟唱」与「纯文本歌词」：这个数字为 0 时界面
+    不做高亮跟随，避免整段文本被当成一行反复闪。
+
+    按行统计而非按时间戳个数：一行里可能有多个时间戳（同一句重复出现），
+    那仍然是「一行」。
+    """
     return sum(1 for line in (text or "").split("\n") if TIMESTAMP.search(line))
 
 
-def parse_meta(text: str) -> dict[str, str]:
-    meta: dict[str, str] = {}
-    for line in normalize_lrc(text).split("\n"):
-        match = META.match(line.strip())
-        if match:
-            meta[match.group(1).lower()] = match.group(2).strip()
-    return meta
-
-
 def sidecar_path(audio_path: Path) -> Path:
+    """音频文件对应的同名 ``.lrc`` 路径（仅换后缀，不检查存在性）。
+
+    只换后缀不做 ``exists()``：读、写、删除三个场景都要用这个路径，
+    其中两个场景里文件本来就不存在。
+    """
     return audio_path.with_suffix(".lrc")
 
 
@@ -133,6 +137,14 @@ def read_sidecar(audio_path: Path) -> Optional[str]:
 
 
 def write_sidecar(audio_path: Path, lyrics: str, *, encoding: str = "utf-8") -> Path:
+    """把歌词写成同名 ``.lrc`` 外挂文件，返回写入路径。
+
+    UTF-8 时写 ``utf-8-sig``（带 BOM）：Windows 上的老播放器与部分车载
+    设备认 BOM 才能正确识别 UTF-8，不带 BOM 会被当成本地编码显示成乱码。
+
+    非 UTF-8 时额外加一行 ``[ti:]``：GBK 等编码的 LRC 播放器通常要求
+    首行是标签行，直接以时间戳开头会被整段忽略。
+    """
     path = sidecar_path(audio_path)
     text = normalize_lrc(lyrics)
     if encoding == "utf-8":

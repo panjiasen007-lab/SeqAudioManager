@@ -54,6 +54,12 @@ class TrackTableModel(QAbstractTableModel):
     PlayingRole = Qt.UserRole + 1
 
     def __init__(self, tracks: Optional[list[Track]] = None, parent=None):
+        """建模型并把初始曲目建成 id 索引。
+
+        ``_playing_*`` 三个字段是「正在播放」标记的三件套：路径 + CUE 轨号（联合标识）、
+        对象引用（兜底匹配）、以及缓存的行号。行号必须缓存：delegate 每画一列都会问
+        ``PlayingRole``，若每次线性扫列表，表格重绘会退化成 O(n²)。
+        """
         super().__init__(parent)
         self._tracks: list[Track] = list(tracks) if tracks else []
         self._row_of: dict[int, int] = self._build_index()
@@ -70,6 +76,12 @@ class TrackTableModel(QAbstractTableModel):
 
     @staticmethod
     def _identity(track: Track) -> tuple[str, int]:
+        """取「曲目身份」：``(路径字符串, CUE 轨号)``。
+
+        为什么要联合标识：CUE 分轨的十几个子轨共享同一个物理文件路径，只比路径会把
+        整张专辑的行全部点亮。没有 CUE 条目时轨号为 -1，退化成「按文件比」。
+        ``getattr`` 兜底是为了兼容早期没有 ``cue_track_entry`` 属性的 Track 实例。
+        """
         entry = getattr(track, "cue_track_entry", None)
         seq = int(getattr(entry, "sequence", getattr(entry, "index", -1)) or -1) if entry else -1
         return (str(getattr(track, "path", "")), seq)
@@ -91,10 +103,22 @@ class TrackTableModel(QAbstractTableModel):
                 )
 
     def _refresh_playing_row(self) -> None:
+        """重算并缓存「正在播放」的行号（取第一个匹配行）。
+
+        只在结构变化或标记变化时调用：``set_tracks`` / ``add_tracks`` / ``remove_rows`` /
+        ``set_playing``。不给它在 ``data()`` 里按需重算，就是因为会被每列调用。
+        """
         rows = self._playing_rows()
         self._playing_row = rows[0] if rows else -1
 
     def _playing_rows(self) -> list[int]:
+        """找出所有「正在播放」的行。
+
+        正常情况只有 1 行，但同一文件被重复加入列表时可能多行 —— 标记要把它们全部
+        点亮，不能只亮第一行。主匹配失败时退化成按**对象同一性**找：曲目在批处理中被
+        替换（``Track`` 换了新实例）时路径与轨号可能一致，也可能都没变但对象已换，
+        两套判据可以覆盖这两种情况。
+        """
         if not self._playing_path:
             return []
         ref = getattr(self, "_playing_track_ref", None)
@@ -107,11 +131,21 @@ class TrackTableModel(QAbstractTableModel):
         return rows
 
     def playing_row(self) -> int:
+        """返回缓存的播放行号；越界（被删掉的行）统一返回 -1。
+
+        外面（mini 播放器、快捷键）拿它做「定位到当前曲」，越界给 -1 比抛 IndexError
+        更省事，调用方只需判一次 ``>= 0``。
+        """
         if 0 <= self._playing_row < len(self._tracks):
             return self._playing_row
         return -1
 
     def _default_font(self):
+        """取应用默认字体作为加粗的基准。
+
+        延迟导入 ``QGuiApplication``：本模块在无 GUI 的测试里也会被 import（模型本身
+        不需要 QApplication 就能构造），模块级导入 ``QtGui`` 在纯 headless 环境易踩坑。
+        """
         from PySide6.QtGui import QGuiApplication
 
         return QGuiApplication.font()
@@ -122,12 +156,19 @@ class TrackTableModel(QAbstractTableModel):
 
     # ---- Qt 接口 ----
     def rowCount(self, parent: QModelIndex = QModelIndex()) -> int:  # noqa: B008
+        """返回行数。有父索引时返回 0 —— 这是表格模型，不支持树形层级。"""
         return 0 if parent.isValid() else len(self._tracks)
 
     def columnCount(self, parent: QModelIndex = QModelIndex()) -> int:  # noqa: B008
+        """返回列数，由 ``COLUMNS`` 表驱动；有父索引时返回 0。"""
         return 0 if parent.isValid() else len(COLUMNS)
 
     def headerData(self, section: int, orientation: Qt.Orientation, role: int = Qt.DisplayRole):
+        """表头文案与行号。
+
+        水平表头走 ``i18n.tr_text`` 翻译（``COLUMNS`` 里存的是中文原文，作为翻译键）；
+        垂直表头返回 1 起的行号。非 ``DisplayRole`` 一律返回 ``None``，让视图用默认值。
+        """
         if role != Qt.DisplayRole:
             return None
         if orientation == Qt.Horizontal:
@@ -135,6 +176,17 @@ class TrackTableModel(QAbstractTableModel):
         return section + 1
 
     def data(self, index: QModelIndex, role: int = Qt.DisplayRole):
+        """按角色取单元格数据，是整个表格的绘制入口。
+
+        分支要点：
+
+        * ``DisplayRole``：取值函数包在 try 里，**单条曲目的属性异常不能让整张表崩**。
+          状态/无损/鉴定/来源/说明这几列是界面枚举（不是用户数据），要过 i18n。
+        * ``PlayingRole`` / 播放行的 ``FontRole``：驱动左侧播放条与整行加粗。
+        * ``ForegroundRole``：状态列按状态着色，置信度列按 0.8 / 0.62 两档分级，
+          失败行的说明列标红。
+        * ``FontRole`` + 歌名列：有 ``working.title`` 时加粗，表示「标签已改待写盘」。
+        """
         if not index.isValid():
             return None
         track = self._tracks[index.row()]
@@ -191,6 +243,12 @@ class TrackTableModel(QAbstractTableModel):
         return None
 
     def _tooltip(self, track: Track) -> str:
+        """拼整行悬浮提示：路径、状态、技术规格，再按需追加 CUE、备份、歌词来源、
+        变更字段、无损鉴定结论与说明。
+
+        逐项 ``if`` 而非固定模板：曲目在扫描早期只有路径与规格，鉴定/备份/歌词字段都
+        是后补的，硬拼会出现一排「None」。空行不占提示框高度，用户也读不出多余信息。
+        """
         lines = [
             i18n.tr_format("路径：{path}", path=track.path),
             i18n.tr_format("状态：{status}", status=i18n.tr_text(track.status.value)),
@@ -237,6 +295,12 @@ class TrackTableModel(QAbstractTableModel):
 
     # ---- 数据操作 ----
     def set_tracks(self, tracks: list[Track]) -> None:
+        """整表替换（打开文件夹、清空后重填）。
+
+        必须 ``beginResetModel``/``endResetModel`` 成对：否则视图的行数缓存不更新，
+        滚动条与选择区都会错位。内部 ``list(tracks)`` 拷贝一份 —— 模型删行用 ``pop``，
+        共享引用会把调用方持有的列表一起删掉。
+        """
         self.beginResetModel()
         # 拷贝一份：模型删行用 list.pop，共享引用会把调用方的列表也删掉
         self._tracks = list(tracks)
@@ -245,6 +309,11 @@ class TrackTableModel(QAbstractTableModel):
         self.endResetModel()
 
     def add_tracks(self, tracks: list[Track]) -> int:
+        """追加若干曲目到末尾，返回实际追加数量。
+
+        空列表直接返回 0：``beginInsertRows`` 传 ``last = -1`` 会让 Qt 断言失败。
+        用 ``extend`` 而非逐个 append —— 一次插入区间比为每行发一次信号快得多。
+        """
         if not tracks:
             return 0
         self.beginInsertRows(QModelIndex(), len(self._tracks), len(self._tracks) + len(tracks) - 1)
@@ -255,20 +324,31 @@ class TrackTableModel(QAbstractTableModel):
         return len(tracks)
 
     def track_at(self, row: int) -> Optional[Track]:
+        """按行号取曲目；越界返回 ``None``（筛选代理与 delegate 都靠这个判空）。"""
         if 0 <= row < len(self._tracks):
             return self._tracks[row]
         return None
 
     def tracks(self) -> list[Track]:
+        """返回曲目列表的浅拷贝，防止调用方直接改模型内部顺序。"""
         return list(self._tracks)
 
     def refresh_row(self, track: Track) -> None:
+        """按对象刷新单行（标签写回后调）。
+
+        走 ``id()`` 索引 O(1) 定位；找不到说明该曲目已不在模型里（别的线程删过），
+        静默返回 —— 这里抛异常会让批处理线程整个挂掉。
+        """
         row = self._row_of.get(id(track))
         if row is None:
             return
         self.dataChanged.emit(self.index(row, 0), self.index(row, len(COLUMNS) - 1))
 
     def refresh_all(self) -> None:
+        """刷新全部单元格（改设置、切主题、批量鉴定完成后调）。
+
+        空表提前返回：``index(len-1, ...)`` 在空表时是 -1，会让 Qt 打警告。
+        """
         if not self._tracks:
             return
         self.dataChanged.emit(
@@ -301,6 +381,7 @@ class TrackTableModel(QAbstractTableModel):
         return self.remove_rows(rows)
 
     def clear(self) -> None:
+        """清空全部曲目。走 ``set_tracks([])``，复用同一套重置通知。"""
         self.set_tracks([])
 
 
@@ -308,6 +389,11 @@ class TrackFilterProxy(QSortFilterProxyModel):
     """按文本与「只看无损 / 只看失败」筛选。"""
 
     def __init__(self, parent=None):
+        """初始化五路筛选条件：文本、只看无损、只看问题、鉴定分组、规格。
+
+        ``setSortRole(Qt.DisplayRole)`` 必须设：默认排序角色是 ``EditRole``，而本模型
+        只实现 ``DisplayRole``，不设会导致点表头排序时全部当成空值、顺序错乱。
+        """
         super().__init__(parent)
         self._text = ""
         self._lossless_only = False
@@ -322,6 +408,10 @@ class TrackFilterProxy(QSortFilterProxyModel):
         self.invalidateFilter()
 
     def set_text(self, text: str) -> None:
+        """设置文本筛选词（大小写不敏感，前后空白去掉）。
+
+        ``invalidateFilter()`` 是重筛的唯一入口 —— 只改字段不调用，视图不会刷新。
+        """
         self._text = (text or "").strip().lower()
         self.invalidateFilter()
 
@@ -331,14 +421,34 @@ class TrackFilterProxy(QSortFilterProxyModel):
         self.invalidateFilter()
 
     def set_lossless_only(self, enabled: bool) -> None:
+        """开关「只看无损」。
+
+        判据是 ``info.lossless``（由格式与频谱特征推出），不是「文件名带 flac」——
+        所以假的 .flac（MP3 转码冒充）仍会通过这一层，需要叠加鉴定分组筛选。
+        """
         self._lossless_only = enabled
         self.invalidateFilter()
 
     def set_problems_only(self, enabled: bool) -> None:
+        """开关「只看问题」：失败 / 待复核 / 不支持，或鉴定结论可疑。"""
         self._problems_only = enabled
         self.invalidateFilter()
 
     def filterAcceptsRow(self, source_row: int, source_parent: QModelIndex) -> bool:
+        """六道筛选叠加，全部通过才显示该行。
+
+        顺序按「判断成本从低到高」排列，短路掉大多数行：
+
+        1. 无损开关 —— 读一个 bool。
+        2. 规格筛选 —— 采样率/位深比对。DSD 的判定要兼容三种来源：显式 ``dsd_rate``、
+           格式名 DSF/DFF、以及「1bit + 采样率 ≥352.8k」这种只体现在参数上的 DSD。
+           位深筛选一律先排除 DSD —— DSD 的 1bit 不是 PCM 位深，混进「16bit」筛选
+           会让用户以为 DSD 转成了 16bit。
+        3. 鉴定分组 —— ``suspect_any`` 是「可疑 + 假无损」的合并快捷项。
+        4. 只看问题 —— 状态三选一，或鉴定结论可疑。
+        5. 文本 —— 拼文件名/歌名/歌手/专辑/格式做子串匹配，**放最后**：要拼接五个
+           字符串并转小写，是这里最贵的一步。
+        """
         model = self.sourceModel()
         if model is None:
             return True

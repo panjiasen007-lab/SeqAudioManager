@@ -43,6 +43,11 @@ class WriteOutcome:
 
 
 def _absolute_no_symlink(path: Path) -> Path:
+    """取绝对路径（解析符号链接/短名）；失败时退回原路径。
+
+    ``resolve()`` 在路径不存在或盘符离线时会抛 ``OSError``：写盘前做路径
+    安全检查是「尽力而为」，取不到绝对路径就用原值继续，不能因此拒绝写盘。
+    """
     try:
         return path.resolve()
     except OSError:
@@ -128,6 +133,12 @@ def _write_on_copy(
     compat_mode: bool,
     clear_cover: bool,
 ) -> "WriteOutcome":
+    """在副本上写标签，成功后再替换原文件（返回 ``WriteOutcome``）。
+
+    这是写盘安全的核心：直接改原文件时，一旦中途断电或写标签库抛异常，
+    用户会得到一个标签损坏、甚至无法解码的音频文件。写副本 + 原子替换
+    保证「要么完整成功，要么原文件分毫未动」。
+    """
     result = write_tags(
         work,
         tags,

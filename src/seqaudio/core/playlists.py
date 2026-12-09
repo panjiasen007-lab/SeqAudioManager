@@ -34,6 +34,11 @@ _ILLEGAL_NAME = re.compile(r'[\\/:*?"<>|\x00-\x1f]')
 
 
 def _now_text() -> str:
+    """取当前本地时间（带时区）的 ISO 文本，精确到秒。
+
+    带时区是刻意的：播放列表可能被放进同步盘（OneDrive/坚果云）跨机器使用，
+    不带时区的 ``updated_at`` 会让「哪个更新」变成无解的问题。
+    """
     return datetime.now().astimezone().isoformat(timespec="seconds")
 
 
@@ -76,17 +81,36 @@ class Playlist:
 
     @property
     def count(self) -> int:
+        """列表内曲目数（不是「有多少个列表」，那是 ``PlaylistStore.count``）。
+
+        与 ``PlaylistStore.count`` 同名但语义不同，看调用处的接收者是谁：
+        拿到 ``Playlist`` 实例时它是曲目数。
+        """
         return len(self.tracks)
 
     def paths(self) -> list[str]:
+        """只取路径列表（跳过空项），用于快速比对外部目录内容。
+
+        单独提供而不是让调用方遍历 ``tracks``：外部代码大多只关心路径，
+        不必知道内部是字典结构。
+        """
         return [str(item.get("path", "")) for item in self.tracks if item.get("path")]
 
     def to_dict(self) -> dict[str, Any]:
+        """序列化成存储结构；``updated_at`` 为空时现填当前时间。
+
+        现填而不是留空：界面上「最近更新」要有个能显示的值，空字符串会让
+        排序把它排到最前或最后（取决于实现），结果不可预料。
+        """
         return {"name": self.name, "tracks": list(self.tracks),
                 "updated_at": self.updated_at or _now_text()}
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> Optional["Playlist"]:
+        """从存储结构还原；名字规范化后为空则返回 ``None``（该条目丢弃）。
+
+        返回 ``None`` 而不是抛异常：一个坏条目不该让其余几十个列表都读不出来。
+        """
         name = clean_name(str(data.get("name", "") or ""))
         if not name:
             return None
@@ -99,11 +123,27 @@ class PlaylistStore:
     """``playlists.json`` 的读写门面（全部方法都不会抛业务异常）。"""
 
     def __init__(self, path: Optional[Path] = None) -> None:
+        """定位 ``playlists.json``（默认在数据目录下）。
+
+        不在这里创建目录：纯读取场景（首次启动、导入前预览）不该顺手写盘。
+        目录在 ``_write`` 里按需创建。
+        """
         self.path = Path(path) if path is not None else paths.data_dir() / "playlists.json"
 
     # ------------------------------------------------------------ 读写
 
     def _read(self) -> list[Playlist]:
+        """读全部列表；文件缺失/损坏/版本过高时**统一返回空表**，不抛异常。
+
+        四个降级分支，各自的处置不同：
+
+        * 文件不存在 —— 首次启动，返回空表是正常路径，不留日志噪音；
+        * 读盘失败（权限/占用）—— 记 warning 后返回空表，不能挡住启动；
+        * JSON 损坏 —— 先 ``_quarantine()`` 改名留档再返回空表：既不静默删用户
+          数据，也不会下次启动重复报同一个错；
+        * 版本高于本程序 —— 记 warning 后忽略。绝不能尝试解析：新版可能加了
+          字段或改了语义，硬读会把数据写坏。
+        """
         try:
             raw = self.path.read_text(encoding="utf-8")
         except FileNotFoundError:
@@ -136,6 +176,11 @@ class PlaylistStore:
         return result
 
     def _write(self, items: list[Playlist]) -> bool:
+        """整体覆盖写：先写 ``.tmp`` 再 ``os.replace`` 原子替换，失败回滚。
+
+        原子替换是必需的：这个文件存着用户的全部播放列表，写到一半被关机/崩溃
+        就是全丢。失败时把残留的 ``.tmp`` 删掉，避免下次写时撞上旧临时文件。
+        """
         payload = {
             "version": SCHEMA_VERSION,
             "items": [item.to_dict() for item in items],
@@ -166,12 +211,23 @@ class PlaylistStore:
     # ------------------------------------------------------------ 查询
 
     def all(self) -> list[Playlist]:
+        """返回全部列表（每次都重读文件，不缓存）。
+
+        不缓存是有意的：列表文件很小，而多开窗口/外部编辑的场景下缓存会读到
+        过期数据，表现为「刚存的列表不见了」。
+        """
         return self._read()
 
     def names(self) -> list[str]:
+        """只取名字列表（设置面板的下拉框与删除确认用）。"""
         return [item.name for item in self._read()]
 
     def get(self, name: str) -> Optional[Playlist]:
+        """按名字取一个列表；不存在返回 ``None``。
+
+        入参先 ``clean_name`` 再比对：界面传进来的名字可能带首尾空格，
+        不规范化会「明明有这个列表却找不到」。
+        """
         key = clean_name(name)
         for item in self._read():
             if item.name == key:
@@ -179,6 +235,10 @@ class PlaylistStore:
         return None
 
     def count(self) -> int:
+        """已保存的列表数量（判定是否首次使用时用这个，别用 ``len(names())``）。
+
+        内部走一次完整 ``_read()``：文件很小，多读一次换来「不会读到过期数据」。
+        """
         return len(self._read())
 
     # ------------------------------------------------------------ 修改
@@ -195,6 +255,7 @@ class PlaylistStore:
         return self._write(items)
 
     def delete(self, name: str) -> bool:
+        """删除指定名字的列表，返回是否真的删掉了。"""
         key = clean_name(name)
         items = self._read()
         remaining = [item for item in items if item.name != key]
@@ -203,6 +264,7 @@ class PlaylistStore:
         return self._write(remaining)
 
     def rename(self, old: str, new: str) -> bool:
+        """重命名列表，返回是否成功（旧名不存在或新名为空都返回 ``False``）。"""
         old_key, new_key = clean_name(old), clean_name(new)
         if not old_key or not new_key:
             return False
@@ -239,6 +301,7 @@ class PlaylistStore:
         return added
 
     def remove_at(self, name: str, index: int) -> bool:
+        """删除某列表里的第 ``index`` 项，返回是否成功。"""
         key = clean_name(name)
         items = self._read()
         target = next((item for item in items if item.name == key), None)

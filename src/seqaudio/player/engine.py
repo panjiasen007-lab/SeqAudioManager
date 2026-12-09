@@ -60,7 +60,7 @@ from .constants import (
     StageStatus,
     normalize_output_mode,
 )
-from .decoder import DecodeError, DecodeSpec, FfmpegDecoder, int_sample_fmt_for
+from .decoder import DecodeError, DecodeSpec, FfmpegDecoder
 from .dsp import DspChain, int_pipeline_allowed
 from .devices import (
     DeviceBusyError,
@@ -113,12 +113,21 @@ class _Attempt:
     __slots__ = ("ok", "retryable", "level", "message")
 
     def __init__(self, ok: bool, retryable: bool = False, level: int = 0, message: str = "") -> None:
+        """记录一次起播尝试的结果（内部用，不进快照）。
+
+        ``retryable`` 是这个类的全部意义：它为真表示「这一级开流失败但还能降级重试」，
+        为假表示已经 ``_fail`` 过、不能再试（设计 §4.3 硬规则 1/2）。把这两个概念
+        混成一个 bool 会让「失败但可重试」被误判成终态，表现为起播直接黑屏。
+
+        用 ``__slots__``：每次起播要创建多次，省掉字典开销。
+        """
         self.ok = ok
         self.retryable = retryable
         self.level = level
         self.message = message
 
     def __repr__(self) -> str:  # pragma: no cover - 调试用
+        """调试用字符串。只在日志里出现 —— 真正的用户可见文案走 ``message``。"""
         return f"<_Attempt ok={self.ok} retryable={self.retryable} level={self.level}>"
 
 
@@ -145,6 +154,11 @@ class PlayerSnapshot:
     signal: Optional[SignalPath] = None
 
     def to_dict(self) -> dict[str, Any]:
+        """投影成字典（界面与 JSON 直接用）。
+
+        ``signal`` 为空时给空列表而不是 ``None``：面板是循环渲染的，返回 ``None``
+        会让「有没有信号路径」的判断散落成两处。
+        """
         return {
             "state": self.state.value,
             "track": self.item.to_dict() if self.item else None,
@@ -179,6 +193,15 @@ class PlayerEngine:
         decoder_factory: Optional[Callable[..., Any]] = None,
         queue: Optional[PlayQueue] = None,
     ) -> None:
+        """建引擎并装配全部组件（不打开任何设备）。
+
+        构造期只做「纯内存」的准备工作：建队列、DSP 链、信号路径、锁。
+        真正的开流发生在 ``play``/``_switch_to`` 里 —— 构造时开设备会让
+        「打开软件」和「有没有声卡」这两件事绑在一起，没有声卡就启动失败。
+
+        ``output_factory`` / ``decoder_factory`` 是为测试留的注入口：
+        塞假输出与假解码器后，整套播放逻辑可以完全不碰声卡与 ffmpeg。
+        """
         self.settings = settings or Settings()
         self._on_event = on_event
 
@@ -277,30 +300,41 @@ class PlayerEngine:
 
     @property
     def state(self) -> PlayerState:
+        """当前播放状态（枚举）。界面一般用 ``state_value()`` 取字符串。"""
         return self._state
 
     @property
     def queue(self) -> PlayQueue:
+        """播放队列对象（可变）。改它之后必须调 ``set_queue`` 通知引擎。"""
         return self._queue
 
     @property
     def current_item(self) -> Optional[QueueItem]:
+        """当前正在播/待播的队列项；空闲时为 ``None``。"""
         return self._item
 
     @property
     def busy(self) -> bool:
+        """是否处于批处理互斥状态。为真时拒绝新的起播请求（已播的继续播）。"""
         return self._busy
 
     @property
     def error(self) -> str:
+        """最近一次错误的可读文案；无错误为空串。
+
+        返回空串而不是 ``None``：界面大量用它做 ``if engine.error:`` 判断，
+        统一成空串能省掉判空。
+        """
         return self._error
 
     @property
     def volume_db(self) -> float:
+        """当前软件音量（dB）。旁路模式下这只是记录值、不实际生效。"""
         return self._volume_db
 
     @property
     def signal_path(self) -> SignalPath:
+        """信号路径对象（各环节的旁路/改变状态）。"""
         return self._signal
 
     def state_value(self) -> str:
@@ -520,7 +554,11 @@ class PlayerEngine:
         return self._switch_to(item)
 
     def previous(self) -> bool:
-        """上一首。"""
+        """回到上一首；已在队首返回 ``False``。
+
+        不传 ``auto_advance``：``previous`` 本来就是用户动作，不存在「自动」
+        语义。队列决定回到哪一首（随机模式下是历史栈，不是下标减一）。
+        """
         item = self._queue.previous()
         if item is None:
             return False
@@ -585,6 +623,16 @@ class PlayerEngine:
         self._refresh_signal()
 
     def set_eq_enabled(self, enabled: bool) -> None:
+        """开关均衡器，但受两条硬约束强制旁路：
+
+        * **DoP 期间**：位流不能被滤波器碰，一碰就破坏 DSD 标记位，解码器直接
+          失锁发出爆音；
+        * **严格独占下**：产品的「未加软件增益」承诺要成立，EQ 也是软件处理，
+          开了就不成立。
+
+        两处都只记 info 日志、静默降级，不抛：用户点了开关却没生效，日志里能查到
+        原因，界面上不该弹错误。
+        """
         if self._dop_active and enabled:
             log.info("DoP 期间 EQ 被强制旁路（位流不能被滤波器碰）")
             enabled = False
@@ -686,6 +734,11 @@ class PlayerEngine:
     # ------------------------------------------------------------ 位置与快照
 
     def duration_ms(self) -> int:
+        """当前曲目总时长（毫秒）；无曲目返回 0。
+
+        ``item.duration_ms`` 优先、回退到 ``duration`` 秒 × 1000：队列项可能只带了
+        秒（来自标签），没有毫秒精度字段。
+        """
         item = self._item
         if item is None:
             return 0
@@ -709,6 +762,11 @@ class PlayerEngine:
         return max(0, position)
 
     def snapshot_object(self) -> PlayerSnapshot:
+        """返回强类型快照（``PlayerSnapshot``）。
+
+        与 ``snapshot()`` 并存：日常界面要 dict（直接喂给 JSON/信号），测试与内部
+        逻辑要强类型。两个入口共用同一套取值方法，不会出现数字不一致。
+        """
         return PlayerSnapshot(
             state=self._state,
             item=self._item,
@@ -810,6 +868,11 @@ class PlayerEngine:
     # ------------------------------------------------------------ 起播内部
 
     def _settings_mode(self) -> PlayMode:
+        """从设置读播放模式；值非法时回退到顺序播放。
+
+        不抛异常：配置文件可能被手改成 ``"repeat"`` 这种拼写，让软件因为一个
+        模式字符串打不开才是更糟的结果。
+        """
         raw = str(getattr(self.settings, "playback_mode", PlayMode.SEQUENTIAL.value))
         try:
             return PlayMode(raw)
@@ -817,6 +880,15 @@ class PlayerEngine:
             return PlayMode.SEQUENTIAL
 
     def _apply_settings_to_dsp(self) -> None:
+        """把设置里的音量/EQ 一次性下发给 DSP 链。
+
+        两处易错点：
+
+        * 音量按 ``volume_mode`` 判，**与 bypass 无关** —— ``set_volume`` 从来不检查
+          bypass，这里跟着 bypass 判会出现「界面显示 -20 dB 但实际没生效」。
+        * ``playback_dsp_bypass`` 为真时先关 EQ 再 ``return``：直通意味着整条链
+          一个环节都不该动样本。
+        """
         settings = self.settings
         # 音量先按 volume_mode 定位（与 bypass 无关，理由见 set_bypass）
         if str(getattr(settings, "playback_volume_mode", "bypass")) == "software":
@@ -1316,6 +1388,12 @@ class PlayerEngine:
             self._open_failures[bucket] = 0
 
     def _note_open_success(self, key: Optional[tuple] = None) -> None:
+        """记录一次开流成功，清零对应失败计数。
+
+        ``key is None`` 时清**全部**：某些开流路径（如重连）拿不到具体设备键，
+        这时宁可多清也不要留着旧的失败计数，否则下次一个偶发失败就可能触发
+        「作废能力缓存」这种重动作。
+        """
         if key is not None:
             self._open_failures[key] = 0
         else:
@@ -1332,6 +1410,11 @@ class PlayerEngine:
         return self._resolve_device()
 
     def _resolve_device(self) -> Optional[DeviceInfo]:
+        """按设置里的设备名与后端解析出 ``DeviceInfo``；没有可用设备返回 ``None``。
+
+        只吞 ``NoOutputDeviceError``：那是「系统里真没声卡」的正常分支，调用方会
+        走无设备路径。其他异常照常抛 —— 那是编程错误，吃掉只会让问题更难定位。
+        """
         try:
             return devices_mod.resolve_device(
                 str(getattr(self.settings, "playback_device", "") or ""),
@@ -1364,6 +1447,12 @@ class PlayerEngine:
         )
 
     def _make_output(self, ring: PcmRingBuffer, device: Optional[DeviceInfo]) -> Any:
+        """造输出对象；``ring`` 是 float32 时才挂 DSP 钩子。
+
+        ``hook`` 的判据是 **ring 的 dtype** 而不是设置：整数通路下回调里做浮点乘法
+        会抛 ``UFuncOutputCastingError``，异常被回调兜底吞掉就是整场静音。
+        用例注入的 ``output_factory`` 优先，测试完全不必碰声卡。
+        """
         hook = self._hook if str(ring.dtype) == "float32" else None
         if self._output_factory is not None:
             return self._output_factory(ring, device, hook)

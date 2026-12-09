@@ -20,6 +20,14 @@ def app_dir() -> Path:
 
 
 def _writable(directory: Path) -> bool:
+    """探测目录是否真的可写（建目录 + 写一个探针文件 + 删除）。
+
+    只看权限位不够：Windows 上「Program Files」下的目录即便 ACL 允许，
+    也会被 UAC 虚拟化重定向到 VirtualStore，写进去的文件在程序看来"存在"
+    但用户在原路径找不到。实际写一次是最可靠的判断。
+
+    探针文件名带 PID：多实例同时启动时不会互相踩掉对方的探针。
+    """
     try:
         directory.mkdir(parents=True, exist_ok=True)
         probe = directory / f".write_test_{os.getpid()}"
@@ -53,6 +61,12 @@ def asset_path(name: str) -> Path | None:
 
 
 def _kept_data_dir() -> Path:
+    """安装版/不可写环境下的数据目录（APPDATA 下的 SeqAudioManager 子目录）。
+
+    ``APPDATA`` 取不到时退回 ``LOCALAPPDATA``，两者都没有才用临时目录：
+    临时目录会被系统清理，配置丢在这里等于每次重启都重置，
+    所以它是最后手段而不是首选。
+    """
     base = os.environ.get("APPDATA") or os.environ.get("LOCALAPPDATA")
     return (Path(base) if base else Path(tempfile.gettempdir())) / "SeqAudioManager"
 
@@ -100,10 +114,12 @@ def data_dir() -> Path:
 
 
 def config_path() -> Path:
+    """主配置文件路径（``data_dir()/config.json``）。"""
     return data_dir() / "config.json"
 
 
 def presets_path() -> Path:
+    """参数预设文件路径（与 config.json 同目录，便于整体搬迁）。"""
     return data_dir() / "presets.json"
 
 
@@ -121,23 +137,75 @@ def session_path() -> Path:
 
 
 def cache_dir() -> Path:
+    """HTTP 磁盘缓存目录（存在则复用，不存在则创建）。
+
+    每次调用都 ``mkdir(exist_ok=True)``：缓存目录可能被用户的清理工具删掉，
+    缓存写入方不该每次都自己判断一遍。
+    """
     d = data_dir() / "cache"
     d.mkdir(parents=True, exist_ok=True)
     return d
 
 
 def log_dir() -> Path:
+    """日志目录（同上，随取随建）。
+
+    放在 ``data_dir()`` 下而不是系统临时目录：日志是排障的唯一凭据，
+    必须跨重启保留。
+    """
     d = data_dir() / "logs"
     d.mkdir(parents=True, exist_ok=True)
     return d
 
 
 def default_backup_dir() -> Path:
+    """默认的写盘备份目录；用户可在设置里改成别的盘。
+
+    不主动创建：备份目录可能指向一个当前不存在的移动硬盘，
+    在这里 mkdir 会直接失败并让设置面板报错，真正的创建交给写入前那一刻。
+    """
     return data_dir() / "backup"
 
 
-def is_long_path_safe(path: Path) -> bool:
-    """Windows 260 字符限制粗检（长路径需系统启用 LongPathsEnabled）。"""
-    if os.name != "nt":
+def reveal_in_explorer(target: Path | str) -> bool:
+    """在资源管理器里选中一个文件（或打开目录），成功返回 True。
+
+    为什么不用 ``os.system('explorer /select,"...")``
+    -----------------------------------------------
+    那种写法把路径直接拼进命令行字符串，``os.system`` 又交给 cmd.exe 解析。
+    只要路径里出现一个双引号，引号就被提前闭合，后面的 ``&`` / ``|`` 会被
+    cmd 当成新命令执行 —— 形如 ``D:/music/a"&calc&".flac`` 的文件名就能
+    触发任意命令。文件名来自用户扫描的目录，第三方投放一个这样命名的文件
+    即可利用（配合「定位到文件」菜单项，一次点击就执行）。
+
+    当前实现用 ``subprocess.run`` 的**参数列表**形式：``shell=False``，
+    argv 逐个传给 CreateProcess，路径里有什么字符都不会被解释成命令分隔符。
+    """
+    import subprocess
+
+    path = Path(target)
+    try:
+        if os.name != "nt":
+            # 非 Windows：没有"选中"语义，退化为打开其所在目录
+            folder = path if path.is_dir() else path.parent
+            opener = "open" if sys.platform == "darwin" else "xdg-open"
+            subprocess.run([opener, str(folder)], check=False)
+            return True
+
+        if path.exists():
+            # /select, 与路径之间不能有空格：explorer 的参数解析怪癖
+            argv = ["explorer", f"/select,{path}"]
+        else:
+            folder = path if path.is_dir() else path.parent
+            if not folder.is_dir():
+                return False
+            argv = ["explorer", str(folder)]
+        subprocess.run(
+            argv,
+            check=False,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
         return True
-    return len(str(path)) < 255
+    except (OSError, ValueError) as exc:
+        log.warning("在资源管理器中定位失败 %s：%s", target, exc)
+        return False

@@ -12,13 +12,10 @@
 from __future__ import annotations
 
 import re
-import unicodedata
 from dataclasses import dataclass, field
-from difflib import SequenceMatcher
 from typing import Iterable, Optional
 
 from ..core.model import MatchCandidate, Track
-from ..core.script import to_simplified
 from ..core.text import normalize, similarity
 from ..net import aggregator, lrclib
 from ..net.http import HttpClient
@@ -31,6 +28,14 @@ _VERSION_HINTS = (
 
 
 def duration_score(expected: Optional[float], actual: Optional[float]) -> float:
+    """按时长差给 0~1 的相似度分（无信息时给 0.5 中性分）。
+
+    分档而不是线性衰减：时长标签本身就是整秒精度，差 1~2 秒完全可能是
+    「前奏静音算不算」的口径差异，线性打分会把这种正常差异当成不匹配。
+
+    未知时长给 0.5 而不是 0：没有信息时不该惩罚候选，否则缺时长的文件
+    永远匹配不上（很多本地文件确实没写时长）。
+    """
     if not expected or not actual:
         return 0.5  # 未知时给中性分，不奖不罚
     delta = abs(expected - actual)
@@ -95,6 +100,14 @@ class Matcher:
         use_qqmusic: bool = True,
         weights: Optional[ScoreWeights] = None,
     ):
+        """构造匹配器：注入 HTTP 客户端 + 各源开关 + 权重与阈值。
+
+        各源开关逐个具名传参而不是塞一个配置对象：调用方（pipeline.processor）
+        只关心「这一批启用了哪些源」，传 settings 会让 matcher 反向依赖 core.config。
+
+        ``weights or ScoreWeights()``：默认权重在类里集中定义，
+        调用方只在测试里需要覆盖它。
+        """
         self.client = client
         self.threshold = threshold
         self.use_mb = use_musicbrainz
@@ -111,6 +124,14 @@ class Matcher:
         # 多源接力：网易云 → QQ 音乐 → MusicBrainz → iTunes，任何一个「像这首歌」即停。
         # 每个源失败都静默切换，不会因为单个源失效而让整批曲目都匹配不上。
         # duration 传下去让聚合层能按时长救回改过名的版本、也能挡掉明显无关的结果。
+        """多源接力检索元数据（网易云 → QQ → MusicBrainz → iTunes）。
+
+        接力而非并集：并集要等最慢的源返回，接力能在第一个像样的结果处就停，
+        在几百首的批量匹配里这个差别是分钟级的。
+
+        ``duration`` 必须传下去：聚合层用它救回改过名的版本（时长几乎一致
+        但标题不同），也用它挡掉明显无关的结果。
+        """
         return aggregator.search_metadata(
             self.client,
             title,
@@ -124,6 +145,19 @@ class Matcher:
         )
 
     def score(self, track: Track, candidate: MatchCandidate, album_hint: str = "") -> float:
+        """给一个候选打 0~1 的综合分（标题/歌手/专辑/时长/源分数加权）。
+
+        ``s_artist`` / ``s_album`` 缺失时给 0.6 中性分而不是 0：大量本地文件
+        没有歌手或专辑标签，给 0 会让这些曲目永远低于阈值、全部转「待确认」。
+
+        目录推断的专辑（``album_hint``）单独加减分而不是调大 album 权重：
+        它是很强的先验（整批同属一张专辑），但权重一调大就会让「专辑名相似
+        但其实是别的唱片」也被拉上来。分别给 +0.14 / +0.05 / -0.06 三档，
+        命中加分、模糊小加、明确冲突减分。
+
+        末尾 ``max(0.0, min(1.0, total))``：版本惩罚可能把分数压到负数，
+        超出 [0,1] 的置信度会污染下游的阈值判断与百分比显示。
+        """
         w = self.weights
         probe_title = track.working.title or track.original.title or track.path.stem
         probe_artist = track.working.artist or track.original.artist
@@ -162,6 +196,11 @@ class Matcher:
         candidates: Iterable[MatchCandidate],
         album_hint: str = "",
     ) -> list[MatchCandidate]:
+        """给全部候选打分并按置信度降序返回（就地写入 ``candidate.confidence``）。
+
+        就地写而不是返回新对象：下游的候选对话框与「一键确认」都直接读
+        ``candidate.confidence`` 做显示与排序，另存一份映射需要处处同步。
+        """
         scored = list(candidates)
         for candidate in scored:
             candidate.confidence = self.score(track, candidate, album_hint)
@@ -171,6 +210,12 @@ class Matcher:
     # ------------------------------------------------------------ 主流程
 
     def match(self, track: Track, *, need_lyrics: bool = True, album_hint: str = "") -> MatchResult:
+        """主流程：检索 → 打分排序 → 组装 ``MatchResult``（按需补歌词）。
+
+        检索条件里的专辑只取「文件自带标签」的那份，不用目录推断的
+        ``album_hint``：把它当检索条件会把其他发行版直接滤掉，反而可能
+        一首候选都搜不到（打分的先验与检索的过滤是两件事）。
+        """
         title = track.working.title or track.original.title or track.path.stem
         artist = track.working.artist or track.original.artist
         # 检索时只在「文件自带专辑标签」的情况下加 release 限定；
@@ -234,7 +279,3 @@ class Matcher:
                 result.lyrics = lrclib.search_lyrics(self.client, title, "", track.info.duration)
         return result
 
-
-def candidates_for_display(candidates: list[MatchCandidate], limit: int = 8) -> list[tuple[str, str, float]]:
-    """``(来源, 描述, 置信度)``，供 UI 候选列表展示。"""
-    return [(c.source, c.label, c.confidence) for c in candidates[:limit]]

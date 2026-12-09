@@ -76,6 +76,12 @@ class RateUnsupportedError(DeviceError):
     """设备的任何候选采样率都打不开。"""
 
     def __init__(self, message: str, tried: tuple[int, ...] = ()) -> None:
+        """带上「试过哪些采样率」再抛。
+
+        ``tried`` 是给排障用的：用户报「打不开」时，界面能直接列出试过的 44.1k/48k/
+        96k，而不用让用户去翻日志。用 ``tuple`` 而非 ``list``：异常对象可能在信号里
+        跨线程传，不可变类型更安全。
+        """
         super().__init__(message)
         self.tried = tuple(tried)
 
@@ -351,6 +357,12 @@ class DeviceInfo:
         return int(round(float(self.default_samplerate or 0)))
 
     def to_dict(self) -> dict[str, Any]:
+        """投影成可 JSON 序列化的字典（跨层传给 UI / 写诊断报告）。
+
+        同时给 ``name`` 与 ``label``（含 hostapi 前缀）：UI 列表要显示带后端名的
+        完整标签，日志里只关心设备名本身。``backend`` 用反查键而不是 hostapi 名，
+        避免上层再写一遍识别逻辑。
+        """
         return {
             "index": self.index,
             "name": self.name,
@@ -367,6 +379,12 @@ class DeviceInfo:
 
 
 def _hostapi_names() -> list[str]:
+    """取当前所有 hostapi 的名字列表；读不到返回空表。
+
+    异常必须吞掉：没有声卡、缺 PortAudio DLL、ASIO 驱动损坏都会在这里抛，
+    而调用方（``resolve_backend``）只是想把后端键映射成索引 —— 拿不到就用
+    系统默认，不该让启动流程崩在枚举上。
+    """
     try:
         sd = sounddevice()
         return [str(api.get("name", "")) for api in sd.query_hostapis()]
@@ -586,6 +604,11 @@ class DeviceChange:
         return bool(self.added or self.removed or self.default_changed)
 
     def to_dict(self) -> dict[str, Any]:
+        """投影成字典供 UI 层读取（ui 层不允许 import player）。
+
+        除三个字段外还带上计算出的 ``changed``：UI 拿到字典后不必再自己拼
+        「有变化吗」，少一处判断就少一处写错的机会。
+        """
         return {
             "added": list(self.added),
             "removed": list(self.removed),
@@ -646,6 +669,12 @@ class DeviceWatcher:
         *,
         enumerator: Optional[Callable[[str], list[Any]]] = None,
     ) -> None:
+        """记录后端与枚举器，基线置空且标记「未建立」。
+
+        ``enumerator`` 可注入是刻意的：UI 层的 ``PlayerBridge`` 只能返回字典列表，
+        测试也要喂假数据；把「怎么枚举」抽成可替换的函数，本类就只负责「两次做差」
+        这一件事，逻辑可单测。
+        """
         self._backend = str(backend or "")
         self._enumerate: Callable[[str], list[Any]] = enumerator or _enumerate_outputs
         self._names: frozenset[str] = frozenset()
@@ -659,6 +688,7 @@ class DeviceWatcher:
         return self._names
 
     def backend(self) -> str:
+        """当前监视的后端键（空串表示不限后端）。"""
         return self._backend
 
     def primed(self) -> bool:
@@ -779,17 +809,21 @@ class OutputPlan:
 
     @property
     def exclusive(self) -> bool:
+        """本次计划是否走独占（严格或宽松都算）。"""
         return self.mode.is_exclusive
 
     @property
     def rate_fallback(self) -> bool:
+        """采样率是否被降级（与请求值不同）。"""
         return bool(self.requested_rate) and int(self.rate) != int(self.requested_rate)
 
     @property
     def mode_fallback(self) -> bool:
+        """模式是否被降级（严格→宽松、独占→共享等）。"""
         return self.requested_mode is not self.mode
 
     def to_dict(self) -> dict[str, Any]:
+        """投影成字典（信号路径面板与诊断报告读取）。"""
         return {
             "rate": int(self.rate),
             "mode": self.mode.value,
@@ -822,12 +856,22 @@ class DeviceCapability:
     dtypes: dict[int, str] = field(default_factory=dict)
 
     def supports(self, rate: int, mode: OutputMode | str = OutputMode.SHARED) -> bool:
+        """查「该设备在某采样率 + 某模式下是否可用」。
+
+        键是 ``mode.value``（字符串）而不是枚举本身：矩阵要能写进 JSON 缓存，
+        字符串键才可序列化。缺项一律当不可用（``False``），而不是「未知」——
+        界面上「未知」无法绘制，按钮只有可用/不可用两态。
+        """
         mode_value = normalize_output_mode(mode)
         return bool(self.rates.get(int(rate), {}).get(mode_value.value, False))
 
     def supported_rates(
         self, mode: OutputMode | str = OutputMode.SHARED
     ) -> tuple[int, ...]:
+        """返回该模式下所有可用的采样率（升序）。
+
+        排序是必要的：引擎按顺序遍历候选率，乱序会让「优先 44.1k」变成随机命中。
+        """
         mode_value = normalize_output_mode(mode)
         return tuple(
             sorted(rate for rate, flags in self.rates.items() if flags.get(mode_value.value))
@@ -835,10 +879,15 @@ class DeviceCapability:
 
     @property
     def exclusive_usable(self) -> bool:
+        """该设备是否能开宽松独占（至少有一个采样率可用）。"""
         return bool(self.supported_rates(OutputMode.EXCLUSIVE))
 
     @property
     def strict_usable(self) -> bool:
+        """该设备是否能开严格独占（int32 + explicit_sample_format）。
+
+        严格独占是产品最强的卖点之一，界面要靠这个值决定「严格独占」选项是否置灰。
+        """
         return bool(self.supported_rates(OutputMode.EXCLUSIVE_STRICT))
 
     def unlocked_rates(self) -> tuple[int, ...]:
@@ -851,6 +900,12 @@ class DeviceCapability:
         return tuple(sorted(exclusive - shared))
 
     def to_dict(self) -> dict[str, Any]:
+        """序列化能力矩阵，带上派生结论。
+
+        ``exclusive_usable``/``strict_usable``/``unlocked_rates`` 明明可以现算，
+        仍然写进字典：这些是界面与诊断报告直接显示的内容，存下来能让读取方
+        少写一遍派生逻辑，也便于跨会话比对「上次是什么结论」。
+        """
         return {
             "device_index": int(self.device_index),
             "device_name": self.device_name,
@@ -865,6 +920,12 @@ class DeviceCapability:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "DeviceCapability":
+        """从序列化数据恢复；结构异常时**尽量恢复而不是抛**。
+
+        缓存文件可能被手动改坏、也可能是旧版本写的：逐项 try 解析、坏项跳过，
+        能让「键名写错但值都好」的数据仍可用。全抛的话用户只能看到「缓存损坏」
+        然后重新探测十五秒。
+        """
         rates: dict[int, dict[str, bool]] = {}
         raw_rates = (data or {}).get("rates") or {}
         if isinstance(raw_rates, dict):
@@ -962,24 +1023,49 @@ class ProbeCache:
     """进程内能力矩阵缓存（设计 §4.2 的缓存三条失效条件）。"""
 
     def __init__(self) -> None:
+        """建空缓存与空指纹。
+
+        键是 ``(设备索引, 声道数)``：同一台设备在 2 声道与 6 声道下的能力不同，
+        只按设备索引存会把立体声的结论套到多声道上。
+        """
         self._items: dict[tuple[int, int], DeviceCapability] = {}
         self._fingerprint = ""
 
     def clear(self) -> None:
+        """清空全部缓存并重置指纹（下次 ``get`` 会重建基线）。"""
         self._items.clear()
         self._fingerprint = ""
 
     def invalidate(self, device: DeviceInfo | int) -> None:
+        """只作废某台设备的全部条目（换驱动/插拔单个设备时用）。
+
+        按键的第一段匹配：该设备的 2ch/6ch 两条记录要一起删，否则会拿旧矩阵
+        喂给新的声道数。
+        """
         index = device.index if isinstance(device, DeviceInfo) else int(device)
         for key in [k for k in self._items if k[0] == index]:
             self._items.pop(key, None)
 
     def invalidate_all(self) -> None:
+        """作废全部条目但保留指纹（用户手动点「重新探测」时用）。"""
         self._items.clear()
 
     def get(
         self, device: DeviceInfo | int, channels: int = 0, *, refresh: bool = False
     ) -> DeviceCapability:
+        """取设备能力矩阵，未命中就现场探测并缓存。
+
+        三处关键判断：
+
+        * ``channels`` 不传时用设备自身的输出声道数 —— 传 0 表示「按设备默认」，
+          不能当成「0 声道」。
+        * **指纹变了就整表清空**：插拔设备或换驱动后，旧矩阵的结论可能完全错误，
+          拿它显示「支持 192k」比不显示更糟。
+        * ``refresh=True`` 强制重探：用户主动点「重新探测」时不能返回缓存。
+
+        设备不存在直接抛 ``NoOutputDeviceError`` —— 这是调用方的编程错误（用了过期的
+        索引），静默返回空矩阵会让界面显示「什么都不支持」，更难查。
+        """
         info = device if isinstance(device, DeviceInfo) else device_by_index(int(device))
         if info is None:
             raise NoOutputDeviceError(f"设备 {device!r} 不存在")
@@ -1049,6 +1135,7 @@ class ProbeCache:
 
     @property
     def size(self) -> int:
+        """缓存条目数（诊断面板显示用）。"""
         return len(self._items)
 
 
@@ -1057,6 +1144,11 @@ _CACHE = ProbeCache()
 
 
 def probe_cache() -> ProbeCache:
+    """取进程内单例。
+
+    单例是必要的：设置面板与引擎各探一遍会重复跑三十几次
+    ``check_output_settings``，既慢又可能在探测期间与开流抢驱动。
+    """
     return _CACHE
 
 
@@ -1316,6 +1408,12 @@ def plan_output(
     plans: list[OutputPlan] = []
 
     def _add(plan: OutputPlan) -> None:
+        """把计划加进候选列表，但跳过用户已排除的回退层级。
+
+        ``skip_levels`` 语义：上一轮已经失败过的层级不再提供，避免引擎在同一层级上
+        反复重试、把起播拖成几秒。这里用闭包而不是方法，是因为它只服务于
+        ``plan_output`` 内部的候选拼装，没有独立复用价值。
+        """
         if plan.level not in skipped:
             plans.append(plan)
 

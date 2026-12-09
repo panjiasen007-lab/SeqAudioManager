@@ -28,6 +28,10 @@ KEPT = Path(os.environ.get("APPDATA", "")) / "SeqAudioManager"
 
 results: list[tuple[str, bool, str]] = []
 
+#: 发布版对无头自检路由加了闸（见 ``app._headless_allowed``）：
+#: 冻结环境必须显式声明才放行。验收脚本就是合法的调用方，自己立好这个变量。
+os.environ.setdefault("SEQAUDIO_ALLOW_SELFTEST", "1")
+
 
 def check(name: str, ok: bool, detail: str = "") -> None:
     results.append((name, ok, detail))

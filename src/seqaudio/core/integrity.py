@@ -26,6 +26,7 @@ class CheckResult:
 
     @property
     def text(self) -> str:
+        """单行结果文案：``[级别] 说明``，无说明时按 ok 显示「正常/异常」。"""
         return f"[{self.level}] {self.message or ('正常' if self.ok else '异常')}"
 
 
@@ -147,6 +148,15 @@ def _read_dsdiff_chunks(path: Path) -> tuple[bool, str, dict]:
 
 
 def check_structure(path: Path | str) -> CheckResult:
+    """检查文件结构完整性（FLAC 块、MP3 帧、WAV 头等）。
+
+    先做「文件不存在 / 空文件」两个廉价判断再进格式分支：空文件走
+    格式解析会得到「读取失败」这种含糊结论，直接说「空文件」用户才知道
+    该怎么处理。
+
+    FLAC 的 MD5 全零单独判为异常：全零意味着编码时跳过了 MD5 计算，
+    这类文件无法验证完整性，属于「看着正常但验不了」的隐形问题。
+    """
     path = Path(path)
     ext = path.suffix.lower()
     if not path.exists():
@@ -201,6 +211,11 @@ def check_structure(path: Path | str) -> CheckResult:
 
 
 def find_flac_cli() -> Optional[str]:
+    """查找系统的 ``flac`` 命令行工具（用于深度校验），无则返回 ``None``。
+
+    只查 PATH 不查随包目录：官方 flac.exe 授权与体积都不适合随包分发，
+    深度校验是可选增强，缺了应当优雅降级。
+    """
     return shutil.which("flac")
 
 

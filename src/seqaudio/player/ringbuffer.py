@@ -50,6 +50,14 @@ class PcmRingBuffer:
     )
 
     def __init__(self, capacity_frames: int, channels: int = 2, dtype: str = "int16") -> None:
+        """按帧数预分配整块缓冲，运行期不再申请内存。
+
+        容量与声道数必须为正 —— 这两个值来自配置与设备查询，配错时抛在构造处
+        比在回调里越界要好得多。
+
+        ``_buf`` 一次性 ``np.zeros`` 分配：这是「回调线程里不做内存分配」这条铁律的
+        基础，之后所有读写都只在这块内存上移动下标。
+        """
         capacity = int(capacity_frames)
         if capacity <= 0:
             raise ValueError(f"环形缓冲容量必须为正，收到 {capacity_frames!r}")
@@ -81,12 +89,20 @@ class PcmRingBuffer:
 
     @property
     def capacity(self) -> int:
-        """容量（帧）。"""
+        """容量（帧）。
+
+        只读：缓冲建好后容量不再变 —— 回调里若允许改容量，就必须在运行期
+        重新分配，而「回调不分配内存」是整条播放链的前提。
+        """
         return self._capacity
 
     @property
     def channels(self) -> int:
-        """声道数。"""
+        """声道数。
+
+        消费者按它把一维交错数据拆成 ``(frames, channels)``；生产者写入时
+        也按它校验形状，不一致直接抛，避免悄悄变成单声道。
+        """
         return self._channels
 
     @property
@@ -241,6 +257,11 @@ class PcmRingBuffer:
         self.reset()
 
     def __repr__(self) -> str:  # pragma: no cover - 仅日志/调试用
+        """调试用字符串：声道、dtype、当前可读帧数／容量。
+
+        ``available`` 是消费者视角的保守值，日志里看这个数字就能判断是「生产不动」
+        还是「消费超了」，比单看容量有用。
+        """
         return (
             f"<PcmRingBuffer {self._channels}ch {self._dtype} "
             f"{self.available}/{self._capacity} 帧>"

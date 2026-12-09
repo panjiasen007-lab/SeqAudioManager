@@ -48,6 +48,19 @@ class TagEditDialog(QDialog):
     ]
 
     def __init__(self, track: Track, parent=None):
+        """建单曲标签编辑窗（两列字段 + 歌词 + 封面）。
+
+        **尺寸按屏幕可用空间算，不写死**：
+
+        * 默认 880×720，但会被屏幕可用区压到「至少 780×560」的上限内；
+        * 矮屏（笔记本 768 高）上宁可出滚动条，也不能让 Qt 把输入框压成十几像素的一条 —— 所以尺寸只在构造时算一次，且 ``setMinimumSize`` 锁住下限。
+
+        字段布局用 ``i % 2 == 0`` 拆成左右两列：八字段的固定顺序是按「常用度」排的，而不是按左侧/右侧分组 —— 这样左右两列各自从上往下读都是依赖顺序，不会出现「歌手在右、专辑在左」这种跳跃。
+
+        ``textChanged`` 里把文本同步到 tooltip：``QLineEdit`` 显示不下长文本时会从右侧截断，而专辑名全名恰恰是最需要看全的信息，悬停能看到完整值。
+
+        四个 ``Card`` 分区（曲目信息 / 歌词 / 封面）用不同主题色标记，这是纯视觉引导 —— 用户在一屏里找「封面在哪」不需要读标题。
+        """
         super().__init__(parent)
         self.track = track
         self.setWindowTitle(f"编辑标签 — {track.path.name}")
@@ -207,6 +220,11 @@ class TagEditDialog(QDialog):
 
     @staticmethod
     def _mini_form(rows: list[tuple[str, QWidget]]) -> QFormLayout:
+        """建一个紧凑的 ``QFormLayout``（两列布局里各一个）。
+
+        ``AllNonFixedFieldsGrow`` 是关键：默认策略下只有最后一列会拉伸，而这里字段值全部是 ``QLineEdit``，需要它们各自吃掉所在列的剩余宽度 —— 不然右侧会留下一条空白，输入框只有一半宽。
+        标签右对齐（``AlignRight | AlignVCenter``）：中文标签长度不一（「歌名」两字 vs 「专辑艺术家」五字），左对齐会让输入框起点参差不齐。
+        """
         form = QFormLayout()
         form.setContentsMargins(0, 0, 0, 0)
         form.setVerticalSpacing(7)
@@ -219,6 +237,10 @@ class TagEditDialog(QDialog):
 
     @staticmethod
     def _dim_label(text: str) -> QLabel:
+        """建一个弱化的小标签（走 ``hint`` 样式）。
+
+        ``objectName = "hint"`` 而不是内联 ``setStyleSheet``：主主题的 QSS 里已有 ``#hint`` 规则，切换主题时它会跟着变；内联样式是死的，浅色主题下会变成看不清的灰。
+        """
         label = QLabel(text)
         label.setObjectName("hint")
         return label
@@ -262,6 +284,16 @@ class TagEditDialog(QDialog):
         self.fill_hint.setVisible(True)
 
     def _render_cover(self) -> None:
+        """按 ``_pending_cover`` 重绘封面预览。
+
+        三条分支：
+
+        * **无封面** → 虚线边框 + 「无封面」文字。虚线是刻意的视觉语言，表示「这里是个可填充的空位」，与实线的「已有内容」区分；
+        * **能解码** → 缩放到 102×102（``KeepAspectRatio`` + ``SmoothTransformation``）。平滑缩放很重要：封面多是几百像素的方图，用默认的快速缩放缩到 102 会出明显锯齿；
+        * **解码失败** → 显示「无法预览」而不是留空。留空会让用户以为按钮没生效。
+
+        注意这里**不缓存**解码结果：封面切换频率极低（用户手动选图），而缓存要考虑「同一份字节是否已经解过」，不值得。
+        """
         if not self._pending_cover:
             self.cover_label.setText("无封面")
             self.cover_label.setStyleSheet(
@@ -282,6 +314,12 @@ class TagEditDialog(QDialog):
             self.cover_label.setText(i18n.tr_text("无法预览"))
 
     def _pick_cover(self) -> None:
+        """选一张本地图片作为封面。
+
+        MIME 靠**魔数**判断而不是扩展名：``\x89PNG`` 头判 PNG，其余一律当 JPEG。扩展名在这件事上完全不可信 —— 用户可能把 PNG 存成 ``.jpg``，而写进标签的 MIME 会影响播放器/资源管理器能否正确显示封面。
+
+        读文件失败静默返回：用户选了张没权限的图，弹个错误框不如什么也不做 —— 对话框还开着，他可以重新选一次。
+        """
         path, _ = QFileDialog.getOpenFileName(
             self, i18n.tr_text("选择封面图片"), "", i18n.tr_text("图片 (*.jpg *.jpeg *.png *.webp)")
         )
@@ -297,10 +335,22 @@ class TagEditDialog(QDialog):
         self._render_cover()
 
     def _clear_cover(self) -> None:
+        """清空待写入的封面。
+
+        同时清 ``_pending_cover`` 与 ``_pending_mime``：只清前者会让 ``result_tags`` 带着一个空字节 + 旧 MIME 的类型组合，下游写标签时可能被当作「有一张 0 字节的 PNG」。
+        """
         self._pending_cover, self._pending_mime = None, ""
         self._render_cover()
 
     def result_tags(self) -> Tags:
+        """把界面上所有输入汇总成一份 ``Tags``（**已 strip**）。
+
+        基底是 ``track.working.copy()`` 而不是新建空 ``Tags``：这个对话框只编辑八个文本字段 + 注释 + 歌词 + 封面，其余字段（bitrate、采样率、内嵌图之外的元数据）都该原样保留。新建空对象会让它们在保存后全部丢失。
+
+        ``copy()`` 不能省 —— 直接在 ``working`` 上改会让「取消」变成无效操作。
+
+        全部 ``strip()``：用户输入的首尾空格几乎总是误触，而标签里带首尾空格会导致排序、去重、搜索全部对不上（``"Abbey Road "`` != ``"Abbey Road"``）。
+        """
         tags = self.track.working.copy()
         for key, edit in self.edits.items():
             tags.set(key, edit.text().strip())
@@ -331,6 +381,14 @@ class BatchTagEditDialog(QDialog):
     ]
 
     def __init__(self, tracks: list[Track], parent=None):
+        """建批量编辑窗（字段前带复选框）。
+
+        每个字段一个 ``QCheckBox`` + 一个 ``QLineEdit``，且**输入框初始禁用**、由复选框的 ``toggled`` 联动启用。这个联动不是装饰 —— 它把「这个字段要不要改」这个二值决定放在了与输入框物理相邻的位置，用户不需要先想清楚再动手。
+
+        ``placeholderText`` 由 ``_placeholder`` 现算：所有选中曲目该字段一致时显示那个值，不一致显示「多个值」。这是理解批量编辑语义的唯一线索 —— 看到「多个值」就知道别指望这里有个「原值」可参考。
+
+        「全选字段 / 全不选」两个快捷按钮：十个字段逐个点很烦，尤其「全不选」是改错之后的重置入口。
+        """
         super().__init__(parent)
         self.tracks = tracks
         self.setWindowTitle(f"批量编辑标签 — {len(tracks)} 首曲目")
@@ -409,6 +467,10 @@ class BatchTagEditDialog(QDialog):
         layout.addWidget(buttons)
 
     def _set_all(self, checked: bool) -> None:
+        """一次勾选/取消所有字段。
+
+        逐个 ``setChecked`` 而不是设一个类级开关：``toggled`` 信号会跟着发出，输入框的启用状态靠它联动 —— 跳过信号的话勾选框全亮了但输入框还是灰的。
+        """
         for check in self.checks.values():
             check.setChecked(checked)
 
@@ -439,6 +501,13 @@ class CommandPaletteDialog(QDialog):
         commands: list[tuple],
         parent=None,
     ):
+        """建命令面板（搜索框 + 分组列表，Enter 直接执行）。
+
+        ``_commands`` 是 ``(分组, 名称, 快捷键, 回调)`` 四元组的列表，由主窗口收集所有动作后传进来 —— 对话框自己不认识任何具体命令，这样新增功能只需在主窗口的注册表里加一条，面板自动跟上。
+
+        ``self.search.setFocus()`` 放在末尾：面板是键盘唤起的（Ctrl+K），焦点必须直接落在搜索框上，用户张口就能打字；焦点留在列表上的话第一下按键会被当成导航，输入的首字直接丢失。
+        ``_apply_filter("")`` 先跑一次渲染全部命令 —— 不能留空列表等第一次输入，用户打开面板就该看到全部可选项。
+        """
         super().__init__(parent)
         self.setWindowTitle("命令面板")
         self.resize(640, 520)
@@ -489,6 +558,22 @@ class CommandPaletteDialog(QDialog):
         self.search.setFocus()
 
     def _apply_filter(self, text: str) -> None:
+        """按关键词过滤并**重建整个列表**（含分组标题）。
+
+        ``haystack`` 同时拼了分组名、命令名、快捷键三者：
+        用户找「上一首」可能打命令名，找「全局快捷键」可能打 ``Ctrl+``，只搜名称会让一半的检索意图落空。
+
+        分组标题是**插入到结果里的普通条目**，因此有两个必须处理的地方：
+
+        * ``setFlags(Qt.NoItemFlags)`` —— 标题不可选、不可点，否则回车会选中一个没有回调的标题；
+        * ``setData(Qt.UserRole, None)`` 的缺席（即不设值）成为判据 —— ``_accept_current`` 靠「UserRole 是不是 None」来区分标题与命令。
+
+        ``index`` 存的是 ``_commands`` 里的**原始下标**而不是过滤后的序号：过滤后行号与原始列表的下标不再对应，存原始下标才能在执行时拿对回调。
+
+        ``_filtered`` 同步维护一份可见命令的原始下标表：外部只需要「当前过滤出哪些命令」时不必再扫一遍列表项。
+
+        末尾把光标移到**第一个真命令**（跳过标题）：否则打开面板时光标停在第一个分组标题上，直接回车什么都不会发生。
+        """
         keyword = (text or "").strip().lower()
         self.list.clear()
         self._filtered = []
@@ -524,6 +609,13 @@ class CommandPaletteDialog(QDialog):
                 break
 
     def _accept_current(self) -> None:
+        """确认：把光标所在的那条命令交出去。
+
+        **从当前行开始向后环形找第一个「真命令」**，而不是直接用 ``currentItem``：
+        列表里混着分组标题（``Qt.NoItemFlags``、``UserRole`` 为 ``None``），用户可能用方向键停在标题上直接回车。环形（``% count``）保证停在最后一个条目时也能回到开头找到命令。
+
+        ``0 <= index < len(self._commands)`` 再校验一次：过滤后列表的行号与 ``_commands`` 的下标是两套编号，中间靠 ``UserRole`` 存原始下标，读出来的值必须再夹一次范围才敢拿去索引。
+        """
         item = self.list.currentItem()
         if item is None:
             return
@@ -541,6 +633,16 @@ class CandidateDialog(QDialog):
     """候选匹配列表（需求 3.2.5）。"""
 
     def __init__(self, track: Track, candidates: list[MatchCandidate], parent=None):
+        """建候选匹配列表。
+
+        每行的显示格式是 ``[置信度%] 来源 | 标签``，有轨号时再追加「曲目 N」。置信度放最前是为了让「哪个更可信」在扫视时第一时间可见 —— 用户来这个对话框就是为了挑一个，而不是读全文。
+
+        ``UserRole`` 存的是整个 ``MatchCandidate`` 对象而不是下标：候选列表是本次匹配的快照，不存在「外部数据变了、下标失效」的问题，存对象比存下标再去查一次表直接。
+
+        ``itemDoubleClicked`` 直接 ``accept()``：双击选中是列表的通用手势，不必强迫用户再点一次「使用选中项」。
+
+        头部 ``setWordWrap(True)``：本地歌名 + 歌手拼起来常超过 680 px，不换行就从右侧截断，而这行正是用户判断「选哪个候选」的依据。
+        """
         super().__init__(parent)
         self.track = track
         self.candidates = candidates
@@ -583,6 +685,10 @@ class CandidateDialog(QDialog):
         layout.addWidget(buttons)
 
     def _accept(self) -> None:
+        """确认当前候选并关闭。
+
+        ``if item`` 而非 ``if item is not None`` 之外还挡了空列表——候选为空时 ``currentItem()`` 返回 ``None``，此时直接 ``accept()`` 会让 ``selected`` 保持 ``None`` 而对话框正常关闭，调用方得靠「result 是 Accepted 但 selected 为空」这种别扭状态判断。这里先判空、不关窗，语义更干净。
+        """
         item = self.list.currentItem()
         if item:
             self.selected = item.data(Qt.UserRole)
@@ -593,6 +699,18 @@ class RenamePreviewDialog(QDialog):
     """重命名预览（需求 3.5：先看效果确认后再执行）。"""
 
     def __init__(self, plan: RenamePlan, parent=None):
+        """建重命名预览表（三列：状态 / 原名 / 新名）。
+
+        顶部信息行的「跳过数」是**算出来的**而不是取的：
+        ``len(plan.items) - len(plan.pending) - len(plan.blocked)``。
+        ``RenamePlan`` 只暴露 ``pending``（要改的）与 ``blocked``（冲突的），「不变」这一类没有独立字段 —— 用总数减掉这两类即可，避免在 ``RenamePlan`` 上加一个恒等于减法的冗余属性。
+
+        状态列三档：冲突 → 改名 → 不变。冲突排第一优先判断，因为一个被阻塞的条目即使 ``changed`` 也不该显示成「改名」。
+
+        冲突行的新名位置显示 ``item.reason`` 而不是新文件名：用户需要知道「为什么改不了」（同名文件已存在 / 非法字符），而不是看到一个本来也不会生效的目标名。
+
+        ``NoEditTriggers`` + ``resizeColumnsToContents``：这是只读预览表，允许编辑会让人误以为能在这里改文件名，而改的只是表格里的文字。
+        """
         super().__init__(parent)
         self.plan = plan
         self.setWindowTitle(f"重命名预览 — {len(plan.pending)} 项待改名")

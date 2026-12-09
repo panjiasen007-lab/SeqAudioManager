@@ -55,10 +55,12 @@ def normalise_format(value: str | None) -> str:
 
 
 def format_suffix(value: str | None) -> str:
+    """格式码 → 输出文件后缀（``.flac`` / ``.wav``）。"""
     return _SUFFIX[normalise_format(value)]
 
 
 def format_label(value: str | None) -> str:
+    """格式码 → 界面上显示的格式名（含体积说明）。"""
     return _FORMAT_LABEL[normalise_format(value)]
 
 
@@ -71,6 +73,11 @@ class SplitSummary:
     elapsed_sec: float = 0.0
 
     def text(self) -> str:
+        """分轨导出的汇总文案（成功/总数、带歌词、失败）。
+
+        ``created/total`` 用分数形式而不是两个独立数字：用户一眼就能看出
+        「12 轨里出了 3 个」这种部分失败，比读两个数字再自己减更快。
+        """
         return (
             f"分轨导出：成功 {self.created}/{self.total}，"
             f"带歌词 {self.with_lyrics}，失败 {self.failed}"
@@ -78,6 +85,12 @@ class SplitSummary:
 
 
 def _find_ffmpeg() -> Optional[str]:
+    """取 ffmpeg 路径；导入失败或找不到时返回 ``None``。
+
+    包 ``except Exception`` 是因为 ``core.authenticity`` 在导入时会连带
+    尝试加载 imageio_ffmpeg，缺包时抛的是 ``ImportError`` 而非业务异常 ——
+    分轨模块不该因此整块不可用，找不到就由上层给出「缺解码组件」的提示。
+    """
     try:
         from ..core.authenticity import find_ffmpeg
 
@@ -157,6 +170,15 @@ def split_one(
 
 
 def _safe_filename(number: int, title: str, suffix: str = ".flac") -> str:
+    """按「序号 - 歌名.后缀」生成安全的输出文件名。
+
+    ``\\/:*?"<>|`` 这九个字符在 Windows 上是非法字符，不替换会直接
+    ``OSError``；用下划线替换而不是删除，能保住字符位置、避免两个不同
+    歌名撞成同一个文件名。
+
+    歌名为空时回退 ``Track NN``：CUE 里没有 TITLE 行很常见，
+    空名字会让所有轨都变成 ``01 - .flac`` 这样互相覆盖。
+    """
     title = (title or "").strip() or f"Track {number:02d}"
     for ch in '\\/:*?"<>|':
         title = title.replace(ch, "_")
@@ -437,6 +459,12 @@ def _local_cover(folder: Path) -> tuple[Optional[bytes], str]:
 
 
 def _dsf_duration(path: Path) -> float:
+    """读 DSF/DFF 文件的时长（失败返回 0）。
+
+    ``with_cue=False``：这里只需要这个文件本身的时长，带 CUE 探测会去
+    找同目录的 CUE 并展开，白白多做一轮 IO 还可能拿到分轨时长。
+    包 ``except`` 是因为刚写出的 DSF 可能还没被刷到磁盘，探测会失败。
+    """
     from ..core.probe import probe as _probe
 
     try:

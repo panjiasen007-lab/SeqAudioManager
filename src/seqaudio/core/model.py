@@ -62,6 +62,11 @@ class TrackStatus(str, enum.Enum):
 
     @property
     def is_terminal(self) -> bool:
+        """状态是否已到终态（不会再变）。
+
+        「进行中」的三种（读取/匹配/写入）不算终态 —— 批量处理的进度计数、
+        「是否全部完成」的判断都靠这个区分，判错会导致进度条永远停在 99%。
+        """
         return self in (TrackStatus.DONE, TrackStatus.SKIPPED, TrackStatus.FAILED, TrackStatus.UNSUPPORTED)
 
 
@@ -102,18 +107,23 @@ class AudioInfo:
     # ---- 展示辅助 ----
     @property
     def bitrate_text(self) -> str:
+        """码率的展示文本，如 ``1411 kbps``；无值时给全角破折号占位。"""
         if not self.bitrate:
             return "—"
         return f"{self.bitrate / 1000:.0f} kbps"
 
     @property
     def sample_rate_text(self) -> str:
+        """采样率展示文本，如 ``44.1 kHz``（用 ``:g`` 去掉多余的 .0）。"""
         if not self.sample_rate:
             return "—"
         return f"{self.sample_rate / 1000:g} kHz"
 
     @property
     def depth_text(self) -> str:
+        """位深展示文本。DSD 优先显示 DSD64/128 这类速率名 —— DSD 没有「位深」
+        概念，硬套 1 bit 会让用户误以为音质很低。
+        """
         if self.dsd_rate:
             return self.dsd_rate
         if self.bit_depth:
@@ -134,6 +144,7 @@ class AudioInfo:
 
     @property
     def duration_text(self) -> str:
+        """时长展示文本，如 ``4:05``；未知时给占位符。"""
         if not self.duration:
             return "—"
         total = int(self.duration)
@@ -141,6 +152,7 @@ class AudioInfo:
 
     @property
     def kind_text(self) -> str:
+        """格式种类的展示文本（含 DSD/PCM 的区分）。"""
         return "无损" if self.lossless else "有损"
 
 
@@ -171,13 +183,24 @@ class Tags:
     )
 
     def get(self, key: str) -> str:
+        """按字段名取文本值。
+
+        不存在或为 ``None`` 时统一返回空串，调用方可以无脑 ``.strip()`` —— 
+        标签补全逻辑里到处是「取出来判断是否为空」，这里不开特例能省掉大量判空。
+        """
         return getattr(self, key, "") or ""
 
     def set(self, key: str, value: str) -> None:
+        """按字段名写文本值；字段不存在时静默忽略（容忍外部传入的未知键）。"""
         if hasattr(self, key):
             setattr(self, key, value or "")
 
     def is_blank(self) -> bool:
+        """是否所有参与补全的文本字段都为空。
+
+        只看 ``TEXT_FIELDS``（封面与歌词不算）：一个只有封面的文件在语义上
+        仍是「没有标签」，应当被匹配流程当作空白处理。
+        """
         return not any(self.get(k).strip() for k in self.TEXT_FIELDS)
 
     def filled_ratio(self) -> float:
@@ -186,6 +209,7 @@ class Tags:
         return sum(1 for k in keys if self.get(k).strip()) / len(keys)
 
     def copy(self) -> "Tags":
+        """深拷贝一份（封面字节共享引用，不复制，避免大图重复占内存）。"""
         return Tags(**{**{f: getattr(self, f) for f in self.__dataclass_fields__}})
 
     def merge(self, new: "Tags", mode: ConflictMode = ConflictMode.FILL_EMPTY_ONLY) -> list[str]:
@@ -215,6 +239,7 @@ class Tags:
         return changed
 
     def to_dict(self) -> dict[str, Any]:
+        """转成可 JSON 序列化的字典（封面字节转 base64，无封面时为 None）。"""
         d = {k: v for k, v in asdict(self).items() if k != "cover"}
         d["has_cover"] = bool(self.cover)
         return d
@@ -244,6 +269,7 @@ class MatchCandidate:
     note: str = ""
 
     def to_tags(self) -> "Tags":
+        """把候选转成待写入的 ``Tags``；缺 albumartist 时用 artist 兜底。"""
         return Tags(
             title=self.title,
             artist=self.artist,
@@ -259,6 +285,11 @@ class MatchCandidate:
 
     @property
     def label(self) -> str:
+        """候选的展示标签，形如 ``歌手 - 歌名（专辑 / 年份）``。
+
+        给「候选列表」用的人类可读摘要：同名不同版（live/remix/不同专辑）
+        必须能一眼分开，所以专辑与年份括号附在后面。
+        """
         flags = []
         if self.album:
             flags.append(self.album)
@@ -284,6 +315,11 @@ class CueTrack:
 
     @property
     def duration(self) -> float:
+        """本轨时长（秒）。
+
+        用下一轨的起点减本轨起点算出来；末轨没有下一轨，由解析器在收尾时
+        用音频总长补齐，所以这里只需 ``max(0, ...)`` 防止脏数据给出负值。
+        """
         return max(0.0, (self.end_ms - self.start_ms) / 1000.0)
 
 
@@ -312,6 +348,7 @@ class CueSheet:
 
     @property
     def is_single_track(self) -> bool:
+        """该 CUE 是否只有一个曲目（整轨镜像常见的退化情形）。"""
         return len(self.tracks) <= 1
 
 
@@ -348,18 +385,34 @@ class Track:
     # ---- 派生属性 ----
     @property
     def name(self) -> str:
+        """文件名（含扩展名）：列表里「文件名」列的显示源，也用于日志。
+
+        取 ``path.name`` 而不是把路径存一遍：CUE 分轨与整轨共享同一个 path，
+        各存一份副本只会让重命名后出现不同步。
+        """
         return self.path.name
 
     @property
     def title(self) -> str:
+        """显示用歌名：working → original → 文件名主干，三级回退。
+
+        必须回退到文件名：很多抓轨文件一个标签都没有，列表里整片空白用户
+        根本没法判断哪首是哪首。三级顺序也说明「用户的编辑（working）优先于
+        文件里的原始值（original）」。
+        """
         return self.working.title or self.original.title or self.path.stem
 
     @property
     def artist(self) -> str:
+        """显示用歌手：working 优先于 original，都没有时为空串。
+
+        不回退到文件名：文件名里的歌手常带分隔符与专辑前缀，猜错了比空着更误导。
+        """
         return self.working.artist or self.original.artist
 
     @property
     def album(self) -> str:
+        """显示用专辑：working 优先于 original。"""
         return self.working.album or self.original.album
 
     @property
@@ -381,12 +434,23 @@ class Track:
 
     @property
     def exists(self) -> bool:
+        """文件当前是否还在磁盘上（捕获 OSError）。
+
+        包 try 是因为 Windows 上路径过长或盘符被卸载时 ``exists()`` 本身会抛
+        ``OSError``，而所有调用方（清理、去重、导出）都把它当纯判断用，
+        让它抛出去会把整批处理打断。
+        """
         try:
             return self.path.exists()
         except OSError:
             return False
 
     def note(self, message: str) -> None:
+        """追加一条处理备注（去重，保持首次出现的顺序）。
+
+        去重是必要的：同一首歌可能被「去水印」「去序号」「自动对齐」各记一次，
+        重复的相同文字会把详情面板刷满，用户看不到真正不同的那几条。
+        """
         if message and message not in self.notes:
             self.notes.append(message)
 
@@ -396,6 +460,14 @@ class Track:
         self.changed_fields.clear()
 
     def to_dict(self) -> dict[str, Any]:
+        """导出为可 JSON 化的字典（报表、诊断快照、测试断言共用）。
+
+        ``confidence`` 保留三位小数：匹配分数是浮点，原值会写出
+        ``0.8749999999999999`` 这种噪声，报表里读不出信息。
+
+        只导出 ``working`` 标签而不带 ``original``：报表描述的是「处理后的结果」，
+        两个都带会让 CSV 宽度翻倍且没人分得清该看哪一列。
+        """
         return {
             "path": str(self.path),
             "status": self.status.value,

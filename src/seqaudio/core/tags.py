@@ -76,6 +76,12 @@ _READ_ONLY_MODULES: set[str] = set()
 
 
 def _module_name(obj: Any) -> str:
+    """取 mutagen 对象的格式模块短名（``flac`` / ``id3`` / ``mp4`` …）。
+
+    后面 ``_READ_ONLY_MODULES`` / ``_SAVE_VIA_TAGS`` 两个集合都按它匹配，
+    所以只取最后一段、不带包路径 —— 集合里写 ``dsdiff`` 而不是
+    ``mutagen.dsdiff``。
+    """
     return type(obj).__module__.rsplit(".", 1)[-1]
 
 
@@ -118,6 +124,11 @@ def open_audio(path: Path | str) -> Optional[Any]:
 
 
 def _first(value: Any) -> str:
+    """取多值标签的第一个值并去空白；空容器/``None`` 返回空串。
+
+    几乎所有标签字段在 mutagen 里都可能是 list（ID3 允许多值），界面只显示
+    一个。空容器单独判是因为 ``value[0]`` 会 IndexError。
+    """
     if isinstance(value, (list, tuple)):
         if not value:
             return ""
@@ -226,6 +237,17 @@ def _family(obj: Any) -> str:
 
 
 def _read_vorbis_cover(obj: Any, raw: Any) -> tuple[Optional[bytes], str]:
+    """读 Vorbis 系（FLAC/OGG/Opus）的内嵌封面。
+
+    两条路径：
+
+    1. mutagen 已解析好的 ``pictures`` —— 优先取 type 3（封面正面），没有就
+       取第一张。这是 FLAC 的常规情况。
+    2. OGG 常见的 ``metadata_block_picture`` 基串 —— 需要 base64 解码后还原
+       成 ``Picture``。OGG 没有 ``pictures`` 属性，只能走这条。
+
+    全部包在 try 里：封面是可选数据，任何一张坏图都不该让整个读标签流程失败。
+    """
     try:
         pictures = getattr(obj, "pictures", None)
         if pictures:
@@ -251,12 +273,22 @@ def _read_vorbis_cover(obj: Any, raw: Any) -> tuple[Optional[bytes], str]:
 
 
 def _first_block(value: Any) -> Any:
+    """取多值块的第一个（不解包内容）。
+
+    与 ``_first`` 的区别：这个返回原始对象（可能是 bytes），给需要保留类型
+    的调用方用；``_first`` 会 ``str()`` 一遍，二进制数据就废了。
+    """
     if isinstance(value, (list, tuple)):
         return value[0]
     return value
 
 
 def _read_id3_cover(raw: Any) -> tuple[Optional[bytes], str]:
+    """读 ID3（MP3/WAV/AIFF）的 APIC 帧封面。
+
+    用 ``getall`` 取全部 APIC 而不是 ``get``：一首歌可能存多张图（封面、
+    封底、艺人照），``get`` 只返回第一张。取 type 3（封面正面）优先。
+    """
     try:
         frames = raw.getall("APIC")
         if frames:
@@ -268,6 +300,11 @@ def _read_id3_cover(raw: Any) -> tuple[Optional[bytes], str]:
 
 
 def _read_ape_cover(raw: Any) -> tuple[Optional[bytes], str]:
+    """读 APE（Monkey's Audio / WavPack）的 ``Cover Art (Front)`` 二进制项。
+
+    APE 的封面格式是「文件名 + 零字节 + 图片字节」，所以要先按零字节切开
+    丢掉文件名。没有分隔符时整段当图片（部分写入工具不写文件名）。
+    """
     try:
         item = raw.get("Cover Art (Front)")
         if item is not None:
@@ -282,6 +319,11 @@ def _read_ape_cover(raw: Any) -> tuple[Optional[bytes], str]:
 
 
 def _read_mp4_cover(raw: Any) -> tuple[Optional[bytes], str]:
+    """读 MP4/M4A 的 ``covr`` 原子封面。
+
+    MIME 不能嗅探：``covr`` 里的数据是裸字节，mutagen 用 ``imageformat``
+    标记（14 = PNG，其余按 JPEG）。这里按它映射，而不是调 ``_sniff_mime``。
+    """
     try:
         covers = raw.get("covr")
         if covers:
@@ -295,6 +337,10 @@ def _read_mp4_cover(raw: Any) -> tuple[Optional[bytes], str]:
 
 
 def _read_id3_lyrics(raw: Any) -> str:
+    """读 ID3 的 USLT（非同步歌词）帧正文；没有返回空串。
+
+    只取第一帧：多语言歌词会存多个 USLT，界面只显示一份，取第一个足够。
+    """
     try:
         frames = raw.getall("USLT")
         if frames:
@@ -305,6 +351,12 @@ def _read_id3_lyrics(raw: Any) -> str:
 
 
 def _sniff_mime(data: Optional[bytes]) -> str:
+    """按魔数判断图片 MIME，认不出按 JPEG。
+
+    比 ``net.http.sniff_image_mime`` 多认了 GIF 与 RIFF(WebP)：标签里的封面
+    来源更杂（可能是用户手动塞进去的任意图）。空数据也返回 JPEG —— 让上游
+    拿到的永远是合法 MIME，少一处判空。
+    """
     if not data:
         return "image/jpeg"
     if data[:8] == b"\x89PNG\r\n\x1a\n":
@@ -322,7 +374,19 @@ def _sniff_mime(data: Optional[bytes]) -> str:
 
 
 class TagWriteResult:
+    """写标签的结果：是否成功、可读消息、以及实际写进去的字段名。
+
+    ``written`` 记录字段名（``title`` / ``artist`` …）而不是原始键名，
+    因为上层要用它更新 ``Track.changed_fields`` 与界面上的「已改」标记，
+    那些地方用的是统一字段名。
+    """
+
     def __init__(self, ok: bool, message: str = "", written: list[str] | None = None):
+        """构造写盘结果：是否成功、说明、实际写入的字段名。
+
+        ``written or []``：调用方常传 ``None`` 表示「没记录」，存成 ``None``
+        会让下游的 ``len(outcome.written)`` 直接抛异常。
+        """
         self.ok = ok
         self.message = message
         self.written = written or []
@@ -370,6 +434,16 @@ def write_tags(
 
 
 def _write_vorbis(obj: Any, tags: Tags, written: list[str], clear_cover: bool) -> None:
+    """写 Vorbis 注释字段（FLAC/OGG/Opus）。
+
+    约定：
+
+    * ``obj.tags is None`` 时先 ``add_tags()`` —— 裸 FLAC 可能一个注释块都没有。
+    * 值为空时**删除该键**而不是写空串：Vorbis 里「TITLE 存在但为空」和
+      「没有 TITLE」是两件事，后者才会让播放器回退到文件名。
+    * ``comment`` 字段空值跳过（不删）：注释字段常被别的工具写入版权信息，
+      这里只是「用户没填就不动」。
+    """
     if obj.tags is None:
         obj.add_tags()
     raw = obj.tags
@@ -421,6 +495,11 @@ def _write_vorbis(obj: Any, tags: Tags, written: list[str], clear_cover: bool) -
 
 
 def _id3_text_encoding(compat_mode: bool) -> int:
+    """按兼容模式选 ID3 文本编码：UTF-16 或 UTF-8。
+
+    兼容模式给老设备/老播放器用 —— 它们不认 ID3v2.4 的 UTF-8，只认 UTF-16
+    （带 BOM）。这是一个实测出来的开关，不是理论洁癖。
+    """
     from mutagen.id3 import Encoding
 
     return Encoding.UTF16 if compat_mode else Encoding.UTF8
@@ -434,6 +513,15 @@ def _write_id3(
     compat_mode: bool,
     clear_cover: bool,
 ) -> None:
+    """写 ID3 标签（MP3/WAV/AIFF/DSF）。
+
+    三件事必须一起处理：文本帧（TIT2/TPE1…）、注释帧（COMM，带语言与描述
+    两个必填子字段）、封面帧（APIC）。
+    ``id3_version`` 决定用 v2.3 还是 v2.4 保存（v2.3 兼容性更好但需要 UTF-16）。
+
+    ``clear_cover`` 时才删 APIC —— 默认保留：用户只想改歌名，不该顺手把
+    封面弄没。
+    """
     from mutagen.id3 import (
         APIC,
         COMM,
@@ -513,6 +601,11 @@ def _write_id3(
 
 
 def _write_ape(obj: Any, tags: Tags, written: list[str], clear_cover: bool) -> None:
+    """写 APEv2 标签（Monkey's Audio / WavPack / Musepack）。
+
+    APE 的键是自由字符串，值与 Vorbis 一样「空即删除」。歌词走单独的
+    ``LYRICS`` 项，封面走 ``Cover Art (Front)`` 二进制项。
+    """
     from mutagen.apev2 import APEValue, BINARY
 
     if obj.tags is None:
@@ -543,6 +636,14 @@ def _write_ape(obj: Any, tags: Tags, written: list[str], clear_cover: bool) -> N
 
 
 def _write_mp4(obj: Any, tags: Tags, written: list[str], clear_cover: bool) -> None:
+    """写 MP4/M4A 的 iTunes 风格原子标签。
+
+    MP4 的值一律是 **list**（``raw[key] = [value]``）—— 这是格式要求，写字符串
+    会直接抛类型错误。
+
+    内部 ``_pair`` 把 ``3/12`` 形式的曲号拆成 ``(3, 12)`` 元组：MP4 的
+    ``trkn`` 原子是二进制结构，不是字符串。
+    """
     from mutagen.mp4 import MP4Cover
 
     if obj.tags is None:
@@ -557,6 +658,12 @@ def _write_mp4(obj: Any, tags: Tags, written: list[str], clear_cover: bool) -> N
             del raw[key]
 
     def _pair(text: str) -> list[tuple[int, int]]:
+        """把 ``3/12`` 拆成 ``[(3, 12)]``；只有 ``3`` 时总数为 0。
+
+        MP4 的 ``trkn`` / ``disk`` 原子存的是两个 uint16 而非文本，且要求外层
+        是个列表，所以这里直接返回「单元素列表 + 元组」。解析失败一律给
+        ``(0, 0)`` 而不是抛 —— 曲号乱填不该让整次写标签失败。
+        """
         num, _, total = (text or "").partition("/")
         try:
             n = int(num) if num.strip() else 0
@@ -591,6 +698,12 @@ def _write_mp4(obj: Any, tags: Tags, written: list[str], clear_cover: bool) -> N
 
 
 def _write_asf(obj: Any, tags: Tags, written: list[str]) -> None:
+    """写 ASF/WMA 标签。
+
+    ASF 没有自由键名，只能往固定的 ``WM/*`` 属性里塞；字段映射表就是它的
+    全部能力边界。注意 ``Author`` 与 ``WM/AlbumTitle`` 这类历史命名不统一，
+    不能按统一规则生成。
+    """
     if obj.tags is None:
         obj.add_tags()
     raw = obj.tags

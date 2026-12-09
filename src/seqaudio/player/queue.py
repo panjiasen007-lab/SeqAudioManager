@@ -46,7 +46,20 @@ class QueueItem:
 
     @property
     def key(self) -> tuple[str, Optional[int]]:
-        """去重/定位用的稳定键。"""
+        """去重/定位用的稳定键：``(路径, CUE 轨号)``。
+
+        **必须带上 ``cue_track``**：一张整轨 FLAC 展开成 12 首后，12 个
+        ``QueueItem`` 的 ``path`` 完全相同。只用路径当键，``index_of``
+        永远返回第一条 —— 表现为「点第 5 首播的是第 1 首」、当前播放行高亮
+        永远停在专辑第一首。
+
+        ``Optional[int]``：非 CUE 条目是 ``None`` 而不是 ``0``。用 0 会和
+        「第 0 轨」（实际不存在的编号）混淆，而且 ``None`` 在元组比较里
+        能明确表达「没有子轨这个概念」。
+
+        返回元组而不是拼字符串：元组可直接哈希、可比较，``index_of`` 里用
+        ``==`` 逐项比，不需要处理分隔符恰好出现在路径里的情况。
+        """
         return (str(self.path), self.cue_track)
 
     @property
@@ -142,6 +155,16 @@ class PlayQueue:
         items: Optional[Iterable[QueueItem]] = None,
         mode: PlayMode = PlayMode.SEQUENTIAL,
     ) -> None:
+        """建队列（并立刻洗出第一轮的待播池）。
+
+        ``index = 0 if self.items else -1``：空队列用 ``-1`` 而不是 ``0`` —— ``0`` 是一个合法下标，会让 ``current()`` 在空队列上误判「有当前项」，而 ``-1`` 配合 ``0 <= index < len`` 自然落到 ``None``。
+
+        ``mode`` 同时收枚举与字符串并做转换：从设置反序列化出来是字符串，引擎内部传枚举，两条来源都走这里。
+
+        构造期就 ``_reset_shuffle_pool()`` 而不等第一次 ``next()``：让「刚建好队列就切到随机」和「播放中切到随机」走同一份池，不会出现第一种情况池为空、第一次 ``next()`` 才现洗的时序差异。
+
+        ``_history``（上一首的依据）与 ``_shuffle_pool``（一轮不重复的待播池）是两个独立机制 —— 随机模式下没有 ``_history``，「上一首」就只能靠模式推断，听感上是错的。
+        """
         self.items: list[QueueItem] = list(items or [])
         self.index: int = 0 if self.items else -1
         self.mode: PlayMode = mode if isinstance(mode, PlayMode) else PlayMode(mode)
@@ -161,9 +184,21 @@ class PlayQueue:
     # ------------------------------------------------------------ 只读
 
     def __len__(self) -> int:
+        """队列长度（曲目数）。
+
+        实现它之后 ``bool(queue)`` 与 ``if queue:`` 都能用，但这里仍然显式写了 ``__bool__``，原因见那个方法的说明。
+
+        ``len`` 直接取 ``items``：循环里频繁调用（每次 ``next`` 的边界判断都会用），必须 O(1)，不能有需要维护的缓存。
+        """
         return len(self.items)
 
     def __bool__(self) -> bool:
+        """是否有曲目（显式实现，不依赖 ``len() > 0``）。
+
+        看着冗余，但它挡的是一个真实的坑：若只实现 ``__len__``，``bool(queue)`` 会走 Python 的「长度非零即真」协议，语义上等价 —— 但一旦将来给 ``PlayQueue`` 加上 ``__eq__`` 或别的协议，隐式的真值判定会变得难以预测。显式写出来，「空队列为假」就是一条明确的约定而不是协议副产品。
+
+        实现上仍用 ``bool(self.items)``，O(1)。
+        """
         return bool(self.items)
 
     def snapshot(self) -> list[dict[str, Any]]:
@@ -177,11 +212,23 @@ class PlayQueue:
         return None
 
     def at(self, index: int) -> Optional[QueueItem]:
+        """按下标取曲目（越界返回 ``None``）。
+
+        ``int(index)`` 再夹范围：调用方可能从界面表格传回一个 Qt 的整数类型（``QModelIndex.row()`` 在某些绑定下不是原生 ``int``），直接拿去索引列表会 ``TypeError``。
+
+        不用 ``try/except IndexError``：负数下标在 Python 里是**合法**的（``items[-1]`` 是最后一项），而 ``at(-1)`` 的语义应该是「没有第 -1 项」。用范围判断才能挡住负下标。
+        """
         if 0 <= int(index) < len(self.items):
             return self.items[int(index)]
         return None
 
     def total_sec(self) -> float:
+        """队列总时长（秒）。
+
+        ``max(0.0, item.duration)`` 逐项钳制：未知长度的条目是 ``0.0``，但畸形元数据偶尔会给出负数（时长字段被写坏）。负值累加会让总时长变小甚至为负，界面上显示「-3:20」。
+
+        每次现算而不缓存：队列会被 ``load`` / ``insert`` / ``remove`` / ``move`` 多次修改，缓存失效点太多；几百首的求和在这种调用频率下完全不是瓶颈。
+        """
         return float(sum(max(0.0, item.duration) for item in self.items))
 
     def index_of(self, item_or_key: QueueItem | tuple[str, Optional[int]]) -> int:
@@ -288,6 +335,16 @@ class PlayQueue:
         return True
 
     def clear(self) -> None:
+        """清空队列（连同随机池与历史）。
+
+        四个字段全部复位，缺一不可：
+
+        * ``items`` / ``index`` —— 数据本身；
+        * ``_history`` —— 不清的话「上一首」会跳回一个已经不存在的旧下标，``previous()`` 拿到越界索引后行为未定义；
+        * ``_shuffle_pool`` —— 同理，池里全是失效下标，下一次 ``next()`` 会 ``pop`` 出一个不存在的项。
+
+        注意这里**不重建池**（不像 ``__init__``）：空队列没有待播项，池就该是空的，等 ``load`` 之后再由它重置。
+        """
         self.items.clear()
         self.index = -1
         self._history.clear()
@@ -372,6 +429,13 @@ class PlayQueue:
     # ------------------------------------------------------------ 内部
 
     def _remember_current(self) -> None:
+        """把当前下标压入历史栈（供随机模式下的「上一首」）。
+
+        ``0 <= self.index < len`` 判断：``index`` 为 ``-1``（空队列/未开始）时压进去的是个无效下标，会让下一次 ``previous()`` 拿到它然后``current()`` 返回 ``None`` —— 表现为「按上一首没反应」。
+
+        ``512`` 上限并 ``del`` 掉最早的一段：长会话里首数可达上万，无界增长是纯粹的内存泄漏。512 对「往回翻」这个操作足够 —— 用户不会真的想退回到三小时前那一首。
+        用 ``del self._history[:n]`` 而不是 ``pop(0)``：一次切片删除比循环 ``pop(0)``（每次都搬移整个列表）快得多。
+        """
         if 0 <= self.index < len(self.items):
             self._history.append(self.index)
             if len(self._history) > 512:  # 长时间播放不该无限长
@@ -383,6 +447,19 @@ class PlayQueue:
         random.shuffle(self._shuffle_pool)
 
     def _next_shuffle(self) -> Optional[QueueItem]:
+        """随机模式取下一首：从待播池抽一个，池空则重洗一轮。
+
+        **重洗时避开刚播完的那一首**，这是整段最容易做错的地方：
+
+        ``if len(pool) > 1 and pool[0] == previous: pool.append(pool.pop(0))``
+
+        把刚播过的那首从队首挪到队尾，而不是「重抽一次」。重抽在只有两首歌时会死循环；挪到队尾则保证「这一轮不会立刻重复」，同时下一轮它仍然会出现（随机模式不该排除任何歌）。
+        ``len(pool) > 1`` 是必须的守卫：单曲队列里 ``pool[0] == previous`` 恒真，不判就会把自己挪到自己后面，实际什么也没改变。
+
+        两次 ``_remember_current()``：抽之前记一次、抽之后记一次。前者记录「池空时当前正在播的那首」（否则它进不了历史，按上一首会跳过它），后者记录「新切到的这首」。
+
+        ``pop(0)`` 而不是 ``random.choice`` 加 ``remove``：池本身已经 ``shuffle`` 过，顺序取就是随机的，而 ``pop(0)`` 顺带把已播项从池里移除 —— 「抽一个少一个」正是「一轮内不重复」的实现方式。
+        """
         if not self.items:
             return None
         if not self._shuffle_pool:
@@ -400,6 +477,12 @@ class PlayQueue:
         return self.current()
 
     def __repr__(self) -> str:  # pragma: no cover - 日志/调试
+        """调试用的单行描述（``<PlayQueue 12 项 @ 3 sequential>``）。
+
+        带 ``index`` 与 ``mode``：排查「为什么按下一首跳到第 1 首」时，一眼就能看出是索引错了还是模式是 ``repeat_all``。
+
+        ``# pragma: no cover``：只服务日志与交互式调试，不纳入覆盖率。
+        """
         return f"<PlayQueue {len(self.items)} 项 @ {self.index} {self.mode.value}>"
 
 

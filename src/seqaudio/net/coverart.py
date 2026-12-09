@@ -51,6 +51,11 @@ def cover_for_release(
 
 
 def cover_for_release_group(client: HttpClient, rg_id: str) -> tuple[Optional[bytes], str]:
+    """按 release-group id 取 500px 正面封面（CAA）。
+
+    用 release-group 而不是 release：同一张专辑有几十个发行版（各国、各年份、
+    各介质），按 group 查能命中率最高，也避免「同一张专辑不同版本封面不一」。
+    """
     if not rg_id:
         return None, ""
     url = f"{BASE}/release-group/{rg_id}/front-500"
@@ -64,6 +69,11 @@ def cover_for_release_group(client: HttpClient, rg_id: str) -> tuple[Optional[by
 
 
 def has_cover(client: HttpClient, release_id: str) -> bool:
+    """探测某个 release 是否有封面（不下载完整图）。
+
+    取 ``front-250`` 缩略图而不是原图：只判存在性，250px 已经足够，
+    流量与耗时都小一个数量级。
+    """
     url = f"{BASE}/release/{release_id}/front-250"
     try:
         data = client.get_bytes(url, max_size=2 * 1024 * 1024)

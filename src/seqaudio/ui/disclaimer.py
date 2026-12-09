@@ -4,9 +4,6 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from PySide6.QtCore import Qt
-from PySide6.QtGui import QFont
-
 from . import i18n
 from .widgets import LogoMark
 from PySide6.QtWidgets import (
@@ -50,6 +47,11 @@ class DisclaimerDialog(QDialog):
     """首次启动的合规确认弹窗。"""
 
     def __init__(self, parent=None):
+        """使用须知对话框（首次启动强制阅读，模态）。
+
+        ``setModal(True)``：这是合规性的阅读确认，必须挡住主窗口，
+        否则用户可以在没同意的情况下直接操作主界面。
+        """
         super().__init__(parent)
         self.setWindowTitle("音序管家 — 使用须知")
         self.setModal(True)
@@ -97,8 +99,20 @@ class DisclaimerDialog(QDialog):
 
     @staticmethod
     def acceptance_stamp() -> str:
+        """生成一条接受记录（``v1.0@时间``）。
+
+        带版本号：须知内容改版后要让用户重新确认，靠前缀就区分得出来；
+        不带版本号的话，老用户升级后会被旧记录直接跳过。
+
+        精确到分钟：足够判断「什么时候同意的」，也不必写秒。
+        """
         return f"v1.0@{datetime.now():%Y-%m-%d %H:%M}"
 
     @staticmethod
     def is_accepted(stamp: str) -> bool:
+        """判断保存的记录是否已满足本轮确认（前缀匹配 ``v1.0``）。
+
+        只比前缀不比全文：``stamp`` 里带时间戳，全等比较永远不会命中。
+        换版本时改这里的常量即可让所有用户重新确认。
+        """
         return bool(stamp and stamp.startswith("v1.0"))

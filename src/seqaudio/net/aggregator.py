@@ -102,6 +102,17 @@ def search_metadata(
         # 3) 标题不像：只在时长几乎一致时放行（改过名的版本）。
         # 用 strict 版本：评分那边允许「同长度中文」的宽容兜底，但选源不能 ——
         # 否则「旧朋友」会把「给朋友」当成命中，正确的源反而轮不到。
+        """判断某个源的候选是否「够像这首歌」——三道关按可信度从高到低。
+
+        1) 标题像 + 歌手像：最可靠，直接收；
+        2) 标题像但歌手不同：只在时长吻合（±3 秒）时放行 —— 合唱/翻唱常写成
+           不同艺名，但有时间对得上作保；
+        3) 标题不像：只在时长几乎一致时放行 —— 改过名的版本靠时长救回。
+
+        用 ``similarity_strict`` 而不是评分那边的宽容版：评分允许「同长度中文」
+        的兜底，但**选源**不能 —— 否则「旧朋友」会把「给朋友」当成命中，
+        正确的源反而轮不到，整批匹配会稳定地错到另一个源上。
+        """
         duration_ok = bool(
             duration and cand.duration and abs(cand.duration - duration) <= 3.0
         )
@@ -129,6 +140,12 @@ def search_metadata(
     def keep_as_fallback(cand: MatchCandidate) -> bool:
         # 备胎只留「歌名至少对得上」的：整批原样带回会把《偷心》《吻别》
         # 这种搜错的热门歌也一起塞给评分层，等于没校验。
+        """判断某个候选能否进「备胎池」（歌名至少对得上）。
+
+        整批原样带回会把《偷心》《吻别》这种搜错的热门歌一起塞给评分层，
+        等于没校验 —— 备胎池存在的意义是「当前源都不像时还能试试别的」，
+        而不是「什么都留着」。
+        """
         return similarity_strict(title, cand.title) >= 0.5
 
     def rank(cand: MatchCandidate) -> float:
@@ -235,6 +252,17 @@ def fetch_cover(
 
 
 def _download_remote(client: HttpClient, url: str) -> tuple[Optional[bytes], str]:
+    """下载远程封面字节并嗅探 MIME（失败返回 ``(None, "")``）。
+
+    ``attempts=1`` 且 ``timeout=6.0``：封面是「有则加分、没有也能用」的
+    装饰项，重试与长超时会拖慢整批处理，性价比极低。
+
+    ``len(data) <= 128`` 视为无效：部分 CDN 对不存在的图返回一个极短的
+    错误页（HTTP 200），不去掉这个坑会让封面列出现一堆「有封面」的空图。
+
+    MIME 靠字节嗅探而不是信任响应头：这些第三方接口的 ``Content-Type``
+    经常是错的或者干脆是 ``application/octet-stream``。
+    """
     if not url:
         return None, ""
     try:

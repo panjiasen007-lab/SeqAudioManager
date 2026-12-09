@@ -55,6 +55,12 @@ class CircuitBreaker:
     """
 
     def __init__(self, name: str, threshold: int = 3, cooldown: float = 180.0):
+        """建熔断器：``threshold`` 次连续失败后冷却 ``cooldown`` 秒。
+
+        ``threshold`` 下限钳到 1：设成 0 会导致首次失败就永远熔断，等于该数据源
+        完全不可用。``_lock`` 保护计数与开闸时间 —— 批量任务的多个线程会同时
+        报成功/失败。
+        """
         self.name = name
         self.threshold = max(1, threshold)
         self.cooldown = cooldown
@@ -64,6 +70,12 @@ class CircuitBreaker:
 
     @property
     def is_open(self) -> bool:
+        """熔断是否处于打开（拒绝请求）状态。
+
+        冷却到期时顺手把状态复位：这样「到期」不需要额外定时器，任何一次查询
+        都会自动收敛。复位后 ``_failures`` 也清零 —— 否则下次一次失败就又立刻
+        熔断，形成永久死循环。
+        """
         with self._lock:
             if self._open_until and time.monotonic() >= self._open_until:
                 self._open_until = 0.0
@@ -72,16 +84,23 @@ class CircuitBreaker:
             return self._open_until > 0
 
     def allow(self) -> bool:
+        """是否可以发起请求（``is_open`` 的语义化别名）。"""
         if self.is_open:
             return False
         return True
 
     def success(self) -> None:
+        """报一次成功：清零失败计数并立即合闸。"""
         with self._lock:
             self._failures = 0
             self._open_until = 0.0
 
     def failure(self) -> None:
+        """报一次失败：累计到阈值就开闸。
+
+        ``and not self._open_until`` 防止冷却期内反复刷新开闸时间 —— 那样在持续
+        故障时熔断永远不会到期，数据源被永久封死。
+        """
         with self._lock:
             self._failures += 1
             if self._failures >= self.threshold and not self._open_until:
@@ -95,11 +114,24 @@ class HostRateLimiter:
     """按主机最小间隔限流 + 全局并发闸门（防止被 API 封 IP）。"""
 
     def __init__(self, max_concurrency: int = 4):
+        """建限流器：按主机的上次请求时间表 + 全局并发信号量。
+
+        ``max(1, max_concurrency)``：并发度 0 会让信号量永远拿不到，所有请求
+        永久阻塞 —— 配置里读到 0 是常见情况（滑杆拖到底）。
+        """
         self._lock = threading.Lock()
         self._last: dict[str, float] = {}
         self._semaphore = threading.Semaphore(max(1, max_concurrency))
 
     def wait(self, host: str, min_interval: float) -> None:
+        """按主机最小间隔阻塞等待，保证同一主机两次请求不早于 ``min_interval``。
+
+        在锁内 ``sleep`` 是刻意的：这样同一主机的多个线程会真正串行排队。若释放
+        锁再睡，两个线程会同时算出「还没到时间」并一起发出去，限流形同虚设。
+        不同主机互不阻塞（各看自己的 ``_last`` 项）。
+
+        ``min_interval <= 0`` 直接返回：多数接口不限流，省一次加锁。
+        """
         if min_interval <= 0:
             return
         with self._lock:
@@ -112,6 +144,7 @@ class HostRateLimiter:
             self._last[host] = now
 
     def gate(self):
+        """返回全局并发信号量，供 ``with`` 语句限制同时在飞的请求数。"""
         return self._semaphore
 
 
@@ -119,15 +152,30 @@ class DiskCache:
     """URL 级 JSON 缓存，减少重复请求（需求 3.2.7 检索结果本地缓存）。"""
 
     def __init__(self, directory: Optional[Path] = None, ttl_days: int = 30):
+        """建 URL 缓存目录并换算 TTL。
+
+        ``max(1, ttl_days)``：TTL 设成 0 天会让缓存永远立即过期，等于每次请求
+        都重来；下限 1 天至少能挡住同一次批量任务里的重复查询。
+        """
         self.directory = directory or (paths.cache_dir() / "http")
         self.directory.mkdir(parents=True, exist_ok=True)
         self.ttl_seconds = max(1, ttl_days) * 86400
 
     def _key(self, url: str) -> Path:
+        """URL → 缓存文件路径：``<目录>/<sha1 前 2 位>/<sha1>.json``。
+
+        分子目录（前两位十六进制）是为了避免单个目录塞进上万个小文件 —— 
+        Windows 上目录项过多会显著拖慢 ``exists()``。
+        """
         digest = hashlib.sha1(url.encode("utf-8")).hexdigest()
         return self.directory / digest[:2] / f"{digest}.json"
 
     def get(self, url: str) -> Optional[Any]:
+        """读缓存；不存在、过期或解析失败一律返回 ``None``。
+
+        用文件 ``mtime`` 判过期而不是在 JSON 里存时间戳：写入时不用多包一层
+        结构，且用户手动删改缓存文件也能自然生效。
+        """
         path = self._key(url)
         try:
             if not path.exists():
@@ -139,6 +187,11 @@ class DiskCache:
             return None
 
     def set(self, url: str, payload: Any) -> None:
+        """写缓存：先写 ``.tmp`` 再原子替换，失败静默忽略。
+
+        缓存是纯优化：磁盘满、权限不足、路径过长都不该让一次成功的网络请求
+        变成失败。原子替换则保证并发读不会读到半个 JSON。
+        """
         path = self._key(url)
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -149,6 +202,7 @@ class DiskCache:
             pass
 
     def clear(self) -> int:
+        """清空缓存，返回删除的文件数。单个文件删除失败跳过（可能正被别的进程占用）。"""
         count = 0
         for item in self.directory.rglob("*.json"):
             try:
@@ -171,6 +225,11 @@ class HttpClient:
         cache: Optional[DiskCache] = None,
         offline: bool = False,
     ):
+        """建客户端：记录代理、超时、重试策略、缓存与离线开关，然后装配 opener。
+
+        ``cache is not None`` 而不是 ``cache or DiskCache()``：调用方传进来的空缓存
+        对象也是合法值，用 ``or`` 会把它悄悄换成一个新的默认缓存（丢配置）。
+        """
         self.proxy = proxy.strip()
         self.timeout = timeout
         self.user_agent = user_agent
@@ -181,6 +240,13 @@ class HttpClient:
         self._build_opener()
 
     def _build_opener(self) -> None:
+        """装配 urllib 的 opener：有代理就显式挂 ProxyHandler，没代理就留空。
+
+        代理串没写协议时补 ``http://``：用户在设置里多半只填 ``127.0.0.1:7890``，
+        缺协议会让 ``ProxyHandler`` 直接抛异常。
+        不传 handler 时 urllib 会自动读系统代理（IE/环境变量），这正是我们要的
+        默认行为 —— 不能写死 ``ProxyHandler({})``，那会把系统代理也一起禁掉。
+        """
         if self.proxy:
             if "://" not in self.proxy:
                 self.proxy = "http://" + self.proxy
@@ -202,6 +268,19 @@ class HttpClient:
         timeout: Optional[float] = None,
         headers: Optional[dict[str, str]] = None,
     ) -> tuple[bytes, str]:
+        """发一次 GET（含重试与退避），返回 ``(原始字节, Content-Type)``。
+
+        几个关键约定：
+
+        * **404/400 不重试**：资源不存在或参数错，重试一百次也一样，直接抛可读错误。
+        * **429/5xx 重试**：这是「服务器暂时不行」，指数退避 + 抖动（``random.uniform``）
+          避免多个线程同步重试把对方再次打挂。
+        * **超时/连接错误也重试**：DNS 抖动、代理暂时不可用都属于这一类。
+        * **gzip 手动解压**：标准库不会自动处理 ``Content-Encoding``，不解压就把
+          压缩字节当 JSON 喂给 ``json.loads``，报错信息完全对不上真实原因。
+        * **信号量包住整个重试循环**：保证同时在飞的请求数受控，而不是每次重试
+          各自占一个位置。
+        """
         if self.offline:
             raise NetworkError("离线模式已开启")
         if params:
@@ -273,6 +352,13 @@ class HttpClient:
         timeout: Optional[float] = None,
         headers: Optional[dict[str, str]] = None,
     ) -> Any:
+        """取 JSON（走缓存、按主机限流、兼容 JSONP）。
+
+        缓存键用**拼好参数的完整 URL**，不能用裸 ``url`` —— 同一个接口不同查询参数
+        （专辑名不同）会互相覆盖，表现为「搜 A 得到 B 的结果」。
+        JSONP 兜底是给 QQ 音乐这类接口准备的：它们返回
+        ``MusicJsonCallback({...})``，直接 ``json.loads`` 必失败。
+        """
         full = url
         if params:
             query = urllib.parse.urlencode({k: v for k, v in params.items() if v not in (None, "")})
@@ -328,6 +414,12 @@ class HttpClient:
 
 
 def sniff_image_mime(data: bytes) -> str:
+    """按文件头魔数判断图片 MIME，认不出时按 JPEG 处理。
+
+    为什么不看 URL 后缀：封面 URL 经常是无扩展名的 CDN 路径，后缀不可信。
+    默认回 JPEG 是实用选择 —— 写进标签时 MIME 只影响极少数播放器的显示，
+    而 JPEG 是兼容性最好的那个。
+    """
     if data[:8] == b"\x89PNG\r\n\x1a\n":
         return "image/png"
     if data[:3] == b"\xff\xd8\xff":

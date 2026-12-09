@@ -74,6 +74,19 @@ class SacdArea:
 
     @property
     def channels(self) -> int:
+        """从 ``speaker`` 描述里反推物理声道数。
+
+        ``sacd_extract -P`` 给的是人读文本（``2 Channel`` / ``5.1 Channel`` / ``Stereo``），不是数字，所以按三种形态依次匹配：
+
+        1. 出现 ``stereo`` 或 ``2 channel`` → 2；
+        2. ``N.M`` 形态 → ``N*2+M``（``5.1`` 得 11、``5.0`` 得 10。）
+           这个值**只用于 bitrate 展示**：该公式把 ``N`` 当成「成对的前级声道」去乘 2，对真实 5.1（6 声道）是偏高的，属于历史遗留；
+        3. 单纯 ``N channel`` → N。
+
+        注意它**不影响播放**：唯一的消费点是 ``probe_sacd_iso`` 里的 ``AudioInfo``，而那个 area 是 ``select_stereo_area`` 挑出来的 2 声道区，走不到多声道分支。真要播多声道 SACD，得在 ``select_stereo_area`` 那层做设备能力判断，不是改这里。
+
+        全都匹配不上时返回 2：立体声是 SACD 的必备区，退回它比返回 0 安全 —— 下游拿声道数算缓冲与 bitrate，0 会让这些地方直接除零。
+        """
         text = self.speaker.lower()
         if "stereo" in text or "2 channel" in text:
             return 2
@@ -87,6 +100,10 @@ class SacdArea:
 
     @property
     def track_numbers(self) -> list[int]:
+        """本区的轨号列表（``1..starts`` 长度）。
+
+        ``len(starts)`` 而不是 ``track_count``：``-P`` 输出的 ``Track Count`` 有时与实际列出的音轨行数不一致（多声道区尤其明显），以真正解析到的起始时间点数量为准，才不会给不存在的轨造条目。
+        """
         return list(range(1, len(self.starts) + 1))
 
 
@@ -105,6 +122,10 @@ class SidecarInfo:
 
 
 def _tool_names() -> tuple[str, ...]:
+    """按平台给出候选可执行文件名。
+
+    Windows 上优先 ``.exe``，其他平台优先无扩展名 —— 同一个 ``assets/tools`` 目录里可能同时放着两份（打包脚本会把各平台的都带上），顺序决定了在 Windows 上不会误取到无扩展名的那个。
+    """
     if sys.platform.startswith("win"):
         return ("sacd_extract.exe", "sacd_extract")
     return ("sacd_extract", "sacd_extract.exe")
@@ -221,6 +242,15 @@ def select_stereo_area(areas: list[SacdArea]) -> Optional[SacdArea]:
 
 
 def _decode_sacd_text(raw: bytes) -> str:
+    """解码 SACDText 区块里的一段 NUL 结尾字符串。
+
+    先 ``split(b"\x00", 1)[0]`` 截到第一个 NUL：该区块是定长字段，字符串后面全是填充的 0。
+
+    四种编码依次尝试，顺序体现真实来源：``utf-8``（现代刻录工具）→ ``gb18030``（国内碟）→ ``big5``（港台碟）→ ``cp1252``（欧美碟）。
+    之所以敢「试到能解就用」，是因为这些编码在纯 ASCII 上完全一致，只有非 ASCII 字符才会暴露差异；而 SACDText 字段很短，误判概率远小于「一律用 utf-8 导致中文全变乱码」。
+
+    最后兜底 ``cp1252`` + ``replace``：保证一定返回字符串，绝不抛异常 —— 专辑名解不出来不该让整个 ISO 探测失败。
+    """
     raw = (raw or b"").split(b"\x00", 1)[0].strip()
     if not raw:
         return ""
@@ -235,6 +265,13 @@ def _decode_sacd_text(raw: bytes) -> str:
 
 
 def _text_at(block: bytes, offset: int) -> str:
+    """按偏移从区块里取一段字符串。
+
+    ``offset <= 8`` 视为无效：偏移字段本身就在 ``0x10`` 之后，读到 0 或极小值说明头部没解析对，硬取会读到偏移表本身。
+    ``offset >= len(block)`` 同理挡住越界 —— Python 切片不会报错，但会静默返回空串，让人误以为「这个字段是空的」。
+
+    固定读 256 字节：``SACDText`` 的字段上限远小于此，多读的部分会被 NUL 截断逻辑丢掉。
+    """
     if offset <= 8 or offset >= len(block):
         return ""
     return _decode_sacd_text(block[offset : offset + 256])
@@ -260,6 +297,12 @@ def read_sacd_text(iso_path: Path | str) -> tuple[str, str]:
         return "", ""
 
     def offset(at: int) -> int:
+        """从区块头部读出一个大端 u16 偏移（嵌套函数，只在 ``read_sacd_text`` 内可见）。
+
+        四个偏移字段在 ``0x10`` / ``0x12`` / ``0x20`` / ``0x22``，各占 2 字节、**大端序** —— SACD 的格式规范沿用光盘时代的大端约定，用 ``little`` 解出来会是完全不相干的巨大数，然后被 ``_text_at`` 的越界判断静默吞成空串（表现为「专辑名读不出来」而不是报错，很难查）。
+
+        包成闭包而不是模块级函数：它只服务这一个解析流程，``block`` 通过闭包捕获，省掉每次传参。
+        """
         return int.from_bytes(block[at : at + 2], "big")
 
     album = _text_at(block, offset(0x10))
@@ -273,6 +316,14 @@ def read_sacd_text(iso_path: Path | str) -> tuple[str, str]:
 
 
 def _decode_text_file(data: bytes) -> str:
+    """解码同目录的说明文本（``.txt`` / ``.cue`` 等）。
+
+    **先看 BOM**：``\xff\xfe`` / ``\xfe\xff`` 是 UTF-16 LE/BE 的标记，这种文件用 utf-8 硬解会得到一堆 ``\x00`` 夹字母的乱码。BOM 是唯一可靠的判据，不能靠试探（UTF-16 的字节流常常也能被 latin-1 解出来）。
+
+    无 BOM 时走 ``utf-8-sig`` 而不是 ``utf-8``：带 BOM 但已被上面分支漏掉的文件（比如单字节 BOM 被前面逻辑吃掉了）仍能正常解。
+
+    最终 ``latin-1`` + ``replace`` 兜底：latin-1 能解任意字节序列，保证不抛异常 —— 说明文本读不出来只是少几个曲名，不该中断导入。
+    """
     if data.startswith((b"\xff\xfe", b"\xfe\xff")):
         try:
             return data.decode("utf-16")
@@ -287,6 +338,16 @@ def _decode_text_file(data: bytes) -> str:
 
 
 def _sidecar_files(folder: Path) -> list[Path]:
+    """列出目录里像「说明文本」的文件，按可信度排序。
+
+    ``score`` 返回 ``(优先级, 文件名)`` 二元组：
+
+    * 第一维按 ``_TEXT_PRIORITY`` 里的关键词命中位置排名（``info`` / ``readme`` /
+      ``专辑`` 这类名字比 ``tracklist`` 更可能是完整信息）；
+    * 第二维用文件名本身，保证同一优先级内顺序**稳定** —— 不加这一维，``sorted`` 对同 key 的元素保留原顺序，而 ``iterdir()`` 的顺序依赖文件系统，同一目录在不同机器上会选出不同的文件。
+
+    ``rank`` 默认取 ``len(_TEXT_PRIORITY)``（沉底），未命中的文件不会被排除 —— 用户可能把说明存成 ``说明.txt`` 这种意料之外的名字，沉底而不是丢弃，才能在没有任何关键词命中时仍然解析到它。
+    """
     try:
         entries = [p for p in folder.iterdir() if p.is_file()]
     except OSError:
@@ -294,6 +355,15 @@ def _sidecar_files(folder: Path) -> list[Path]:
     candidates = [p for p in entries if p.suffix.lower() in _TEXT_EXTS]
 
     def score(path: Path) -> tuple[int, str]:
+        """给候选文本文件打分（嵌套函数，只在 ``_sidecar_files`` 内可见）。
+
+        返回 ``(优先级, 文件名)`` 二元组，两个维度缺一不可：
+
+        * 第一维按 ``_TEXT_PRIORITY`` 的关键词命中下标排名；
+        * 第二维是文件名本身，用来**保证稳定** —— 同一优先级内的元素若 key 相同，``sorted`` 会保留原顺序，而原顺序来自 ``iterdir()``，依赖文件系统、在不同机器上不一致。加上文件名这一维，同样的目录在任何机器上都选出同一个文件。
+
+        ``next(..., len(_TEXT_PRIORITY))`` 的默认值让未命中任何关键词的文件沉底而不是被丢掉 —— 用户可能把说明存成 ``说明.txt``，关键词表不可能穷举，沉底才能让「什么都没有但目录里有 txt」时仍然解析到。
+        """
         name = path.name.lower()
         rank = next(
             (i for i, keyword in enumerate(_TEXT_PRIORITY) if keyword in name),
@@ -305,6 +375,14 @@ def _sidecar_files(folder: Path) -> list[Path]:
 
 
 def _parse_metadata_fields(text: str) -> dict[str, str]:
+    """从说明文本里抽专辑名 / 歌手 / 发行时间。
+
+    ``re.sub(空白正则, 空串, ...)`` 去掉键名里的空白：中文排版常见「专辑 名称：」这种带空格的写法，不去空白就对不上下面的别名表。
+
+    三个字段各有一组别名（中英混杂），因为说明文本来源五花八门 —— 碟商的印刷稿、网友整理的 nfo、抓取工具生成的 txt 各用各的叫法。
+
+    **全部用 ``setdefault`` 而不是直接赋值**：一个文件里可能出现多次``专辑名称``（比如碟片信息区和正文各写一遍），取第一次出现的那个 —— 文件的头部通常是权威信息，后面可能是引用或附注。
+    """
     fields: dict[str, str] = {}
     for raw_line in text.splitlines():
         line = raw_line.strip()
@@ -325,6 +403,14 @@ def _parse_metadata_fields(text: str) -> dict[str, str]:
 
 
 def _normalise_date(value: str) -> str:
+    """把各种日期写法折成 ``YYYY-MM`` 或 ``YYYY``。
+
+    ``_DATE_RE`` 只抓年和月，容忍 ``2003年5月`` / ``2003.05`` / ``2003-05`` /
+    ``2003/5`` 四种分隔符。
+
+    只有年时返回纯 ``2003`` 而不是 ``2003-01``：伪造一个 1 月会让「按年代排序」把只有年份的碟排到该年最前，是错的。
+    月份补前导零（``int(month):02d``）：``2003-5`` 与 ``2003-05`` 是同一个月份，字符串比较时前者会排到后者后面。
+    """
     match = _DATE_RE.search(value or "")
     if not match:
         return ""
@@ -411,6 +497,14 @@ def read_folder_release_date(iso_path: Path | str) -> str:
 
 
 def _run_print(tool: str, iso_path: Path) -> tuple[int, str]:
+    """调 ``sacd_extract -P`` 读曲目表，返回 (退出码, 合并后的文本)。
+
+    ``cwd=tool_cwd()`` 不是可选项：这个工具用 ANSI 接口读当前目录，中文路径会把字符丢掉（实测 ``音序管家-v1.5.1`` → ``-v1.5.1``）然后报「目录不存在」退出。所以传绝对路径 ``-i`` 的同时，工作目录必须是纯 ASCII 的临时目录。
+
+    ``CREATE_NO_WINDOW`` 防止打包版在 Windows 上弹黑框。
+
+    **输出来源要两边都找**：多数构建写 stdout，但个别环境写 stderr。先看 stdout 里有没有 ``Area Information``；stdout 没有而 stderr 有就换成 stderr；两边都没有就拼起来全交给解析器 —— 解析器自己会跳过无关行，少这一次拼接就会把「明明有输出却解析不到」变成导入失败。
+    """
     try:
         proc = subprocess.run(
             [tool, "-P", "-i", str(iso_path)],

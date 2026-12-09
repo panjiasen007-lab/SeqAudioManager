@@ -126,6 +126,18 @@ class Settings:
     cue_split_format: str = "flac"
     skip_encrypted: bool = True
 
+    # ---- 一键去重（v1.9）----
+    # 六项全部走 from_dict 的白名单 + 钳制，旧 config.json 没有这些键时走
+    # dataclass 默认值，无需迁移脚本。默认值即产品定稿：3 段 × 20 s、阈值 0.92
+    # （实测同源 1.0000 / 异曲 0.0008，中点极宽，留足余量）、默认跨格式比较
+    # —— FLAC 与其转出的 MP3 共存是最典型的重复场景（PRD US-5 / Q3）。
+    dedup_fingerprint_seconds: int = 20       # 每段解码秒数 [5, 60]
+    dedup_fingerprint_segments: int = 3       # 采样段数 [1, 5]，1 时相似度=单段值
+    dedup_similarity_threshold: float = 0.92  # D2 判同阈值 [0.80, 0.995]
+    dedup_cross_format: bool = True           # False 时 D2 只比较同后缀
+    dedup_include_suspect: bool = False       # True 才展示 D4「疑似副本」组
+    dedup_keep_rule: str = "quality"          # quality / space / path
+
     # ---- 界面 ----
     theme: str = "深空"                     # 主题名（见 ui/theme.THEMES）
     language: str = "zh_CN"                 # 界面语言（见 ui/i18n.LOCALES）
@@ -232,23 +244,40 @@ class Settings:
     # ------------------------------------------------------------ 存取
 
     def backup_dir(self) -> Path:
+        """备份根目录（``Path`` 对象）。
+
+        配置里存的是字符串 ``backup_root``，空串表示「用系统默认位置」。
+        这层转换刻意不写进 ``__post_init__``：默认目录依赖 ``paths`` 模块，而 ``paths`` 在测试里会被 monkeypatch 换掉 —— 每次用的时候现算，测试才能各用各的临时目录。
+        """
         if self.backup_root.strip():
             return Path(self.backup_root)
         return paths.default_backup_dir()
 
     def conflict(self) -> ConflictMode:
+        """把字符串 ``conflict_mode`` 解析成 ``ConflictMode`` 枚举。
+
+        ``ValueError`` 回退到 ``FILL_EMPTY_ONLY``：配置文件可能来自更老的版本，里面写着已下线的模式名；直接抛异常会让「打开软件」这个动作失败，而回退只是策略保守一点（只填空字段，不覆盖已有值），无数据风险。
+        """
         try:
             return ConflictMode(self.conflict_mode)
         except ValueError:
             return ConflictMode.FILL_EMPTY_ONLY
 
     def lyrics_mode_enum(self) -> LyricsMode:
+        """把字符串 ``lyrics_mode`` 解析成 ``LyricsMode`` 枚举。
+
+        回退值是 ``SIDECAR``（写旁边文件）而不是内嵌：内嵌写入会改动音频文件本身，是个不可逆的副作用，配置读不懂时宁可保守 —— 只在旁边生成 ``.lrc``。
+        """
         try:
             return LyricsMode(self.lyrics_mode)
         except ValueError:
             return LyricsMode.SIDECAR
 
     def to_dict(self) -> dict[str, Any]:
+        """导出成纯 dict（``dataclass`` 的浅拷贝语义）。
+
+        直接 ``asdict`` 而不做字段白名单：``save`` 前已经过 ``_normalize_*`` 钳制，而 ``from_dict`` 又只认 ``fields(cls)`` 里的名字，多出来的键会在读回时被静默丢弃 —— 所以这里不需要再筛一遍。
+        """
         return asdict(self)
 
     #: EQ 曲线字段（长度必须等于段数；31 段 1/3 倍频程）
@@ -263,6 +292,19 @@ class Settings:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "Settings":
+        """从 dict 还原设置，并做全部迁移与钳制。
+
+        **只认同名字段**（``known`` 集合过滤）：配置文件是用户可见的 JSON，手改时可能写进任意键，``setattr`` 无脑赋值会把奇怪属性挂到实例上，后续 ``asdict`` 又会把它写回文件，越滚越大。
+
+        四段迁移/钳制，顺序有讲究：
+
+        1. **v1.6→v1.7 独占迁移**：老配置只有布尔 ``playback_exclusive``。值为真而模式仍是默认 ``shared`` 时升级成 ``exclusive`` —— 不迁移等于用户升级后独占设置凭空丢失。
+        2. **EQ 段数迁移**：老配置是 10/20 段，现在固定 31 段（1/3 倍频程）。补零/截断后旧曲线形状会变（这是升级的既定代价），但长度对不上会让面板与 DSP 直接崩，比曲线走形严重得多。
+        3. ``_normalize_playback()``：缓冲深度、DSD 目标率等直接决定「有没有声音」，必须在进引擎前收敛 —— 配置文件会被手改、会被别的机器带来。
+        4. ``_normalize_dedup()``：阈值写成 ``3.0`` / ``-1`` / ``"abc"`` 时必须折回可用区间，否则整档去重静默失效（不报错，只是永远判不出来）。
+
+        全程原地修改后返回 ``instance``，不复制 —— 这是构造路径，没人持有旧对象。
+        """
         known = {f.name for f in fields(cls)}
         clean = {k: v for k, v in (data or {}).items() if k in known}
         instance = cls()
@@ -284,7 +326,31 @@ class Settings:
         # 输出模式迁移：老版本默认独占用完会写 "exclusive"；这里保留用户的显式
         # 选择，但对**没有** playback_output_mode 键的全新/老配置维持默认 shared。
         # （dataclass 默认值已是 shared，无需额外动作；显式 exclusive 不覆盖。）
+        # 去重参数钳制：这些值直接决定 D2 判同的召回与误报，手改配置写成
+        # 3.0 / -1 / "abc" 时必须收敛到可用区间，否则整档 D2 静默失效。
+        instance._normalize_dedup()
         return instance
+
+    #: 保留策略白名单。core 不认识 ui，字面量与 `core.dedup.KEEP_RULES` 的
+    #: 一致性由测试守护（这里不 import dedup，避免 config 依赖指纹算法模块）。
+    DEDUP_KEEP_RULES: ClassVar[tuple[str, ...]] = ("quality", "space", "path")
+
+    def _normalize_dedup(self) -> None:
+        """把去重参数折进安全区间（原地修改）。"""
+        self.dedup_fingerprint_seconds = _clamp_int(
+            self.dedup_fingerprint_seconds, 5, 60, 20
+        )
+        self.dedup_fingerprint_segments = _clamp_int(
+            self.dedup_fingerprint_segments, 1, 5, 3
+        )
+        self.dedup_similarity_threshold = _clamp_float(
+            self.dedup_similarity_threshold, 0.80, 0.995, 0.92
+        )
+        # 开关语义：配置文件里写着 "false" 时不能被 bool("false") 当成真
+        self.dedup_cross_format = _clamp_bool(self.dedup_cross_format, True)
+        self.dedup_include_suspect = _clamp_bool(self.dedup_include_suspect, False)
+        if str(self.dedup_keep_rule) not in self.DEDUP_KEEP_RULES:
+            self.dedup_keep_rule = "quality"
 
     @classmethod
     def _normalize_eq_gains(cls, values: Any) -> list[float]:
@@ -336,6 +402,13 @@ class Settings:
         # 这里没有可钳制的字段；列出了是为了说明"为什么别的字段没写在这里"。
 
     def save(self, path: Optional[Path] = None) -> None:
+        """写盘（原子替换）。
+
+        先写 ``.json.tmp`` 再 ``os.replace``：``os.replace`` 在同一文件系统内是原子操作，中途断电/崩溃只会留下临时文件，目标文件要么是旧的完好版本、要么是新的完好版本，**不会出现半截 JSON**。
+        直接覆写的话，写到一半崩溃就会让配置文件变成空文件，下次启动全部设置归零。
+
+        ``ensure_ascii=False``：中文路径与艺术家名要可读，用户会打开这个文件手改。
+        """
         target = path or paths.config_path()
         target.parent.mkdir(parents=True, exist_ok=True)
         tmp = target.with_suffix(".json.tmp")
@@ -344,6 +417,13 @@ class Settings:
 
     @classmethod
     def load(cls, path: Optional[Path] = None) -> "Settings":
+        """读盘。任何失败都返回一份默认设置。
+
+        ``OSError``（文件不存在/权限不足）与 ``JSONDecodeError``（手改写坏）合并处理：这两种情况对调用方是同一件事 —— 「没有可用配置」。
+        启动路径上抛异常等于软件打不开，而丢设置是可以接受的降级。
+
+        注意这里**不备份坏文件**：坏配置留在原地，用户还能自己去修；悄悄改名挪走反而让人找不到它为什么「设置全丢了」。
+        """
         target = path or paths.config_path()
         try:
             data = json.loads(target.read_text(encoding="utf-8"))
@@ -359,10 +439,19 @@ class PresetStore:
     """整套配置的命名预设，一键切换不同曲库的处理方案。"""
 
     def __init__(self, path: Optional[Path] = None):
+        """建预设仓库并立即载入现有预设。
+
+        ``_load`` 在构造期跑：预设列表要在界面打开前就绪（下拉框要用），而且它只读一个小 JSON，惰性加载省不下什么。
+        """
         self.path = path or paths.presets_path()
         self._data: dict[str, dict[str, Any]] = self._load()
 
     def _load(self) -> dict[str, dict[str, Any]]:
+        """读预设文件；坏文件当作空预设集。
+
+        ``isinstance(raw, dict)`` 这层判断不是多余：文件内容可能是合法的 JSON 数组或字符串（用户手改、或别的程序写过），``self._data[name] = ...`` 在 list 上会 ``TypeError``。
+        读失败一律返回 ``{}`` —— 预设丢了不影响主功能，比启动失败好。
+        """
         try:
             raw = json.loads(self.path.read_text(encoding="utf-8"))
             return raw if isinstance(raw, dict) else {}
@@ -370,23 +459,45 @@ class PresetStore:
             return {}
 
     def _flush(self) -> None:
+        """整表写回预设文件。
+
+        每次增删改都全量重写，没有增量更新：预设文件只有几 KB，而增量写要处理并发与半坏状态，得不偿失。
+        这里不做原子替换（不像 ``Settings.save``）—— 预设是用户主动操作触发的、低频、且丢了可以重建，简单覆写够用。
+        """
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.path.write_text(
             json.dumps(self._data, ensure_ascii=False, indent=2), encoding="utf-8"
         )
 
     def names(self) -> list[str]:
+        """预设名列表（已排序）。
+
+        ``sorted`` 是为了让下拉框顺序稳定 —— 按 dict 插入序展示的话，存过新预设后菜单顺序会变，用户找不到上次点的那一项。
+        """
         return sorted(self._data)
 
     def save(self, name: str, settings: Settings) -> None:
+        """保存/覆盖一个命名预设。
+
+        同名直接覆盖（不做「已存在」确认）：确认逻辑属于界面层，这里只管落盘。存的是 ``to_dict()`` 快照而非引用 —— 否则之后改设置会把已保存的预设一起改掉。
+        """
         self._data[name] = settings.to_dict()
         self._flush()
 
     def load(self, name: str) -> Optional[Settings]:
+        """按名字取出预设并还原成 ``Settings``。
+
+        名字不存在时返回 ``None`` 而不是默认设置：调用方需要区分「预设不存在」（该提示用户）与「预设存在但内容为空」。
+        ``if data`` 顺带挡掉空 dict —— 空预设还原出来的就是全默认值，当作「不存在」处理更符合预期。
+        """
         data = self._data.get(name)
         return Settings.from_dict(data) if data else None
 
     def delete(self, name: str) -> bool:
+        """删除预设，返回是否真的删掉了。
+
+        返回布尔而非静默：界面要据此决定是否刷新列表、是否提示「没有这一项」。
+        """
         if name in self._data:
             del self._data[name]
             self._flush()

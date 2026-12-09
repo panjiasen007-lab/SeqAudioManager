@@ -188,6 +188,11 @@ class EqCurveWidget(QWidget):
         bands: Sequence[int] = EQ_BANDS_HZ,
         parent: Optional[QWidget] = None,
     ):
+        """建曲线控件：按段数初始化增益数组，设为固定高度、不接收鼠标事件。
+
+        ``WA_TransparentForMouseEvents`` 是必需的：曲线叠在滑杆区上方，若它吃掉
+        鼠标事件，用户就点不到它下面的东西 —— 而它本身是纯展示，不需要交互。
+        """
         super().__init__(parent)
         self._bands: tuple[float, ...] = tuple(float(f) for f in bands)
         self._gains: list[float] = [0.0] * len(self._bands)
@@ -220,6 +225,18 @@ class EqCurveWidget(QWidget):
         return ratio * width
 
     def paintEvent(self, event) -> None:  # noqa: N802 - Qt 命名
+        """画整条 EQ 曲线：圆角背板、网格、频率轴标注、填充区与曲线本身。
+
+        几处布局上的讲究：
+
+        * 背板用 ``QPainterPath`` 圆角 + ``SURFACE_INPUT`` 色，与输入框同一色阶，
+          视觉上归为「可编辑区域」；
+        * 频率轴是对数刻度（``_x_for_freq``），20 Hz–20 kHz 均分会让低频 31 段挤成
+          一坨 —— 人耳与音乐能量分布本身就是对数感知的；
+        * 落在左右边缘的标注靠内侧对齐，否则「20」和「20k」会被裁掉半个字。
+
+        ``width <= 2`` 直接返回：控件被压到不可见时画下去只有除零风险。
+        """
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing, True)
         rect = QRectF(self.rect()).adjusted(1.0, 1.0, -1.0, -1.0)
@@ -348,6 +365,16 @@ class PlayerEqPanel(QWidget):
     customPresetDeleted = Signal(str)
 
     def __init__(self, parent: Optional[QWidget] = None):
+        """建 31 段 EQ 面板：滑杆数组、数值标签、单元格、自定义预设表与防抖定时器。
+
+        ``_loading`` 是整套「程序化改值」的闸门：任何 ``set_gains`` / 套预设期间都要
+        置真，让滑杆的 ``valueChanged`` 不去反推「用户改了曲线」。没有它，套一个
+        预设会触发 31 次「切到自定义」，预设下拉框立刻被打回「自定义」。
+
+        ``_debounce`` 100 ms 单次触发：拖动一个滑杆会连发几十次 ``valueChanged``，
+        每次都下发 31 个 float 给引擎会让 DSP 频响重算几十遍（每次一次 FFT 全频点
+        相乘），听感上是明显的卡顿。
+        """
         super().__init__(parent)
         self._sliders: list[QSlider] = []
         self._value_labels: list[QLabel] = []
@@ -382,6 +409,12 @@ class PlayerEqPanel(QWidget):
     # ------------------------------------------------------------ 构建
 
     def _build_toolbar(self) -> QHBoxLayout:
+        """搭工具栏：启用开关、预设下拉、重置、保存、删除。
+
+        启用开关的提示文本点明了联动关系（启用 EQ 会自动关闭全局直通）——
+        这个联动在代码里由引擎实现，但用户只能看见开关，不说明就成了「开关有
+        副作用」的黑箱。
+        """
         toolbar = QHBoxLayout()
         toolbar.setContentsMargins(0, 0, 0, 0)
         toolbar.setSpacing(8)
@@ -517,6 +550,11 @@ class PlayerEqPanel(QWidget):
         self._refresh_value_labels()
 
     def gains(self) -> list[float]:
+        """取当前 31 段增益（dB，一位小数）。
+
+        滑杆用整数刻度 + ``EQ_SCALE`` 换算：``QSlider`` 只支持整数，直接当 dB 会
+        只剩 ±12 档，做不到 0.5 dB 微调。
+        """
         return [round(slider.value() / EQ_SCALE, 1) for slider in self._sliders]
 
     def set_enabled(self, enabled: bool) -> None:
@@ -527,6 +565,7 @@ class PlayerEqPanel(QWidget):
         self._refresh_enabled_state()
 
     def is_eq_enabled(self) -> bool:
+        """均衡器总开关当前是否开启。"""
         return self.enable_check.isChecked()
 
     def apply_preset(self, key: str) -> None:
@@ -636,12 +675,25 @@ class PlayerEqPanel(QWidget):
         self._refresh_delete_enabled()
 
     def _current_custom_name(self) -> str:
+        """当前下拉项若是「自定义预设」，返回其名字；否则空串。
+
+        用前缀常量而非另存字段：下拉的 ``currentData`` 本身就编码了「内置 / 自定义 /
+        无」三种状态，多存一个字段就多一处可能与下拉不同步的地方。
+        """
         data = str(self.preset_combo.currentData() or "")
         if data.startswith(CUSTOM_PREFIX):
             return data[len(CUSTOM_PREFIX):]
         return ""
 
     def _on_slider_changed(self, index: int) -> None:
+        """某个滑杆被拖动：刷新数值标签、必要时把预设切到「自定义」，然后启动防抖。
+
+        ``_loading`` 期间只刷标签不往下走：程序化设值时不该触发「用户改了曲线」的
+        后续动作。
+
+        顺序不能换：先调 ``_sync_combo_with_gains`` 再 ``_debounce.start()``，
+        否则防抖到期时下拉框状态还是旧的，会误判成「仍在内置预设上」。
+        """
         self._refresh_value_labels()
         if self._loading:
             return
@@ -671,16 +723,27 @@ class PlayerEqPanel(QWidget):
         self._refresh_delete_enabled()
 
     def _emit_gains(self) -> None:
+        """防抖到期：更新曲线并把 31 段增益发给引擎。"""
         values = self.gains()
         log.debug("EQ 增益：%s", values)
         self.curve.set_gains(values)
         self.gainsChanged.emit(values)
 
     def _on_enabled_toggled(self, checked: bool) -> None:
+        """启用开关变化：刷新控件可用性并向上发出 ``enabledChanged``。
+
+        注意这里**不发** ``gainsChanged``：开关状态与增益是两条独立信号，混在一起
+        会让引擎在关掉 EQ 时又收到一次增益、把刚旁路的状态覆盖回去。
+        """
         self._refresh_enabled_state()
         self.enabledChanged.emit(bool(checked))
 
     def _on_preset_changed(self, _index: int) -> None:
+        """下拉选预设：套用内置或自定义的 31 段值，并**立即**发一次增益。
+
+        预设选择是离散动作，不需要防抖 —— 用户点了「摇滚」就期望马上听到变化。
+        选到「自定义」（空 data）时什么都不做：那是用户拖动滑杆后的中间态。
+        """
         data = str(self.preset_combo.currentData() or "")
         if data.startswith(BUILTIN_PREFIX):
             key = data[len(BUILTIN_PREFIX):]
@@ -697,6 +760,12 @@ class PlayerEqPanel(QWidget):
         self._refresh_delete_enabled()
 
     def _on_save_clicked(self) -> None:
+        """保存当前曲线为自定义预设。
+
+        四道校验按顺序：取消 → 空名 → 与内置预设重名 → 交给 ``save_custom_preset``。
+        与内置重名必须拦：内置预设的 data 前缀是 ``BUILTIN_PREFIX``，同名自定义会
+        让下拉里出现两个看起来一样的项，用户无法分辨哪个能删。
+        """
         name, accepted = QInputDialog.getText(
             self,
             i18n.tr_text("保存预设"),
@@ -720,6 +789,12 @@ class PlayerEqPanel(QWidget):
         self.save_custom_preset(key)
 
     def _on_delete_clicked(self) -> None:
+        """删除当前选中的自定义预设（带确认框）。
+
+        只允许删自定义：内置预设是代码常量，删了下次启动又回来。
+        ``currentData`` 不含自定义前缀时直接返回 —— 删除按钮理论上已置灰，
+        这里再挡一次防程序化调用。
+        """
         name = self._current_custom_name()
         if not name:
             return
@@ -733,6 +808,14 @@ class PlayerEqPanel(QWidget):
         self.delete_custom_preset(name)
 
     def _refresh_value_labels(self) -> None:
+        """刷新 31 个数值标签与曲线。
+
+        三档配色（0 dB 灰 / 正增益绿 / 负增益黄）是给「一眼看出哪里被抬哪里被压」
+        用的：纯文字要逐段读数字，配色让人扫一眼就有形状概念。
+
+        ``background:transparent`` 不能省：这些标签在 QSS 里会被套上单元格背景，
+        设了 ``color`` 之后不重置背景会露出白底。
+        """
         gains = self.gains()
         for label, slider, db in zip(self._value_labels, self._sliders, gains):
             label.setText(format_gain(db))
@@ -746,6 +829,12 @@ class PlayerEqPanel(QWidget):
         self.curve.set_gains(gains)
 
     def _refresh_enabled_state(self) -> None:
+        """按总开关状态批量启用/禁用所有交互控件。
+
+        单元格用**动态属性** ``eqActive`` + ``unpolish/polish`` 换样式：QSS 无法
+        直接按「滑杆是否 enabled」给父单元格上色，只能靠属性选择器。不重刷样式
+        的话属性改了但视觉不变，用户看不出整块已经关掉。
+        """
         enabled = self.enable_check.isChecked()
         for slider in self._sliders:
             slider.setEnabled(enabled)
@@ -759,11 +848,17 @@ class PlayerEqPanel(QWidget):
         self._refresh_delete_enabled()
 
     def _refresh_delete_enabled(self) -> None:
+        """只在「EQ 已启用」且「当前选中是自定义预设」时才允许删除。"""
         self.delete_button.setEnabled(
             self.enable_check.isChecked() and bool(self._current_custom_name())
         )
 
     def sizeHint(self):  # noqa: N802 - Qt 命名
+        """给一个偏宽的默认尺寸（940×430）。
+
+        31 段滑杆要有足够的横向空间，按内容自动算出来的宽度会把滑杆挤成细线，
+        直接给下限更稳。
+        """
         from PySide6.QtCore import QSize
 
         return QSize(940, 430)

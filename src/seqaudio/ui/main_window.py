@@ -38,6 +38,7 @@ from PySide6.QtWidgets import (
     QPlainTextEdit,
     QProgressBar,
     QPushButton,
+    QSizePolicy,
     QSplitter,
     QStatusBar,
     QSystemTrayIcon,
@@ -88,6 +89,7 @@ from .widgets import (
     UI_OPACITY_MAX,
     UI_OPACITY_MIN,
     BrandBar,
+    ElidedPushButton,
     EmptyState,
     SearchInput,
     SectionHeader,
@@ -96,6 +98,7 @@ from .widgets import (
 from .worker import (
     AuthenticityWorker,
     CoverWorker,
+    DedupScanWorker,
     MatchPreviewWorker,
     ProcessorWorker,
     ScanWorker,
@@ -152,6 +155,16 @@ def _asio_reason_text() -> str:
     return ""
 
 
+#: 功能区（八列按钮区）高度上限，单位 px。
+#:
+#: 这个数字是布局的硬约束，不是美观偏好：1040×720 最小窗下，纵向空间被
+#: 品牌栏 / 功能区 / 统计卡 / 播放条 / 状态栏 / 筛选行分完之后，留给曲库
+#: 表格的预算只够 3 行。实测扫描（每次 +4px 重排、数 visibleRegion 里的行）：
+#: 功能区 ≤ 102px 时表格 3 行，106px 起掉到 2 行。当前八列 × 每列 ≤2 个
+#: = 85px，留 17px 余量。任何改动若让功能区超过这个值，都会悄悄吃掉表格行。
+MIN_ACTION_BAR_HEIGHT_OK = 102
+
+
 def initial_window_height(available_height: int, platform_name: str) -> int:
     """默认启动高度：1080p 屏尽量给到 10 行，小屏不超出可用区域。
 
@@ -175,6 +188,21 @@ class LogBridge(QObject):
 
 class MainWindow(QMainWindow):
     def __init__(self, settings: Settings):
+        """建主窗口（构造完成后即处于可交互状态）。
+
+        **顺序有硬性依赖，不能重排**：
+
+        1. ``i18n.set_locale`` 最先 —— 后面每一处 ``tr()`` 都依赖它；
+        2. ``fonts.configure`` 在**任何控件创建之前**：QSS 里的 ``font-family`` 与 ``app.setFont`` 都要吃掉这个全局状态，建完控件再配字体只能重刷一遍；
+        3. ``_build_ui()`` → ``_init_shortcuts()`` → ``apply_theme()``：主题要在控件都建好之后应用（它遍历 ``_i18n_buttons`` 之类注册表）。
+
+        十来个 worker 字段全部先置 ``None``：它们是「同一时刻只允许一个」的长任务句柄，在任何任务启动前必须存在，否则界面里那些 ``if self.worker: self.worker.cancel()`` 的判断会 ``AttributeError``。
+
+        ``_log_bridge`` 的接线是「logging → Qt 信号」的桥：日志回调可能来自工作线程，直接碰控件会崩，必须绕一层信号让 Qt 自己排队到 GUI 线程。
+        ``add_listener`` 放在构造末尾，保证日志控件（在 ``_build_ui`` 里建的）已经存在。
+
+        ``_last_output_mode`` 记「上次保存生效的模式」，用于判断用户是否刚刚切到独占（需要弹一次说明）—— 存成快照而不是每次对比配置文件，因为配置在会话期间会被别处改动。
+        """
         super().__init__()
         i18n.set_locale(getattr(settings, "language", "zh_CN") or "zh_CN")
         self.settings = settings
@@ -196,12 +224,15 @@ class MainWindow(QMainWindow):
         self._undo_stack: list[tuple[list[Track], list[Tags]]] = []
         self._match_workers: list[MatchPreviewWorker] = []
         self.auth_worker: Optional[AuthenticityWorker] = None
+        self.dedup_worker: Optional[DedupScanWorker] = None
         self.cover_worker: Optional[CoverWorker] = None
         self.split_worker: Optional[SplitCueWorker] = None
         self._auth_stopped = False
         self._split_stopped = False
+        self._dedup_stopped = False
         self._stat_cards: dict[str, StatCard] = {}
         self._i18n_buttons: dict[QPushButton, str] = {}
+        self._i18n_labels: dict[QLabel, str] = {}
         self._i18n_stat_keys: dict[str, str] = {}
 
         self.model = TrackTableModel()
@@ -236,6 +267,21 @@ class MainWindow(QMainWindow):
         return initial_window_height(available_h, platform_name)
 
     def _build_ui(self) -> None:
+        """搭整个界面骨架（品牌栏 / 功能区 / 统计卡 / 主分栏 / 底栏 / 状态栏）。
+
+        纵向分区从 ``root`` 往下依次是：``brand_bar`` → ``body``（内含功能区、统计行、``QSplitter``、``player_bar``、底部三栏分割）→ 进度条。
+        ``body`` 被 ``addWidget(body, 1)`` 拉伸，其余都是固定高 —— 窗口变高时多出来的空间全给曲库表格与底部面板。
+
+        几处刻意的做法：
+
+        * ``BackdropWidget`` 作为 ``centralWidget``（不是普通 ``QWidget``）：玻璃拟态背景要自绘，QSS 只能刷纯色；
+        * **播放控件先建、再进页签**：``QTabWidget.addTab`` 会改父级，顺序反了会让别的引用拿不到；
+        * ``QTimer.singleShot(0, ...)`` 延迟勾选面板开关：此刻面板还没显示，立即 ``setChecked`` 会被 Qt 用实际可见性覆盖回去；
+        * ``splitter.setStretchFactor(0, 3)`` / ``(1, 2)``：窗口变宽时按 3:2 分配增量，曲库区始终占主导；
+        * 底部三栏高度**不写死**，交给 ``_apply_adaptive_layout`` 按窗口高度自适应。
+
+        状态栏三个 ``addPermanentWidget``（模式 / 输出设备 / DSD 徽标）放在右侧：左侧留给 ``status_hint``（操作提示），右侧是常驻状态 —— 这是系统状态栏的通行布局。
+        """
         surface = BackdropWidget()
         surface.setObjectName("appSurface")
         self.surface = surface
@@ -467,6 +513,15 @@ class MainWindow(QMainWindow):
     # ---- 引擎事件槽 ----
 
     def _on_player_state(self, state: str) -> None:
+        """引擎状态变化 → 同步主播放条、迷你条、品牌栏状态灯、信号路径。
+
+        四个消费者必须**全部**同步，否则会出现「主条显示播放中、迷你条还在暂停」这种同一份事实两套说法的情况（R2「所见为真」）。
+        ``getattr(self, "mini_player", None)`` 判空是必要的：迷你条是惰性创建的，用户没开过它时属性不存在。
+
+        品牌栏的灯色分两档（PLAYING 用 CYAN、其余用 FG_DIM）：这是整窗唯一的「引擎在动」的全局指示，其余地方都是局部控件状态。
+
+        末尾必刷信号路径：状态切换会改变 bypass/EQ 的实际生效情况，面板上的链路图必须跟着变。
+        """
         self.player_bar.set_state(state)
         if getattr(self, "mini_player", None) is not None:
             self.mini_player.set_state(state)
@@ -541,6 +596,21 @@ class MainWindow(QMainWindow):
                 slider.setToolTip(normal_tip())
 
     def _on_player_track(self, track) -> None:
+        """切歌：把当前曲目分发给主条 / 迷你条 / 歌词面板，并同步播放行标记。
+
+        ``data["cover"] = self._cover_for(path)`` 这一步是**主条与迷你条的封面同源**的关键：两边都读同一个 ``cover`` 字节，所以永远显示同一张图，不会出现「主条有封面、迷你条画默认唱片」。
+
+        ``dict(data)`` 浅拷贝再塞 ``cover``：引擎传来的 dict 可能是内部的共享对象，就地改会污染引擎侧的状态。
+
+        三处连带刷新各有原因：
+
+        * ``_sync_playing_row`` —— 表格里加粗/高亮的那一行要跟着走；
+        * ``_refresh_signal_panel`` —— 声道数、采样率、解码器类型整体变了；
+        * ``_refresh_dop_state`` —— DoP 开关的可用性取决于声道数（多声道不能 DoP）；
+        * ``_refresh_device_status`` —— 采样率变化可能让设备被重新选择。
+
+        注意这里**不重复调 ``poll_now``**：``_refresh_signal_panel`` 内部已经做了一次，同一拍 poll 两次纯属浪费（而且会让「同一帧里两次快照」出现细微不一致）。
+        """
         data = track if isinstance(track, dict) else None
         if data:
             data = dict(data)
@@ -560,6 +630,12 @@ class MainWindow(QMainWindow):
         self._refresh_device_status()
 
     def _on_player_position(self, position: int) -> None:
+        """播放位置回报（约每 100 ms 一次）→ 主条 / 迷你条 / 歌词三处同步。
+
+        总时长取自 ``last_snapshot()`` 而**不用**参数：位置信号本身只带 position，而总长在切歌后可能变（CUE 子轨、变长文件）。用上一拍快照里的值比在这里再问一次引擎便宜，而它最多陈旧 100 ms —— 对进度条显示完全够。
+
+        每 100 ms 都调 ``update_lyrics()``：歌词高亮是靠「当前行号」驱动的，必须跟着位置走。它内部只做三次 ``setText``，成本可以忽略。
+        """
         snapshot = self.player_bridge.last_snapshot()
         total = int(snapshot.get("duration_ms") or 0)
         self.player_bar.set_position(int(position), total)
@@ -570,6 +646,13 @@ class MainWindow(QMainWindow):
             self.mini_player.update_lyrics()
 
     def _on_player_duration(self, duration: int) -> None:
+        """总时长单独变化时重刷进度（不重置当前位置）。
+
+        位置从**滑杆当前值**反推而不是读自己的缓存：用户可能刚拖过滑杆，缓存里还是旧值。
+        ``if self.player_bar.progress.maximum() else 0`` 兜住「最大值仍是 0」（刚切歌、还没设范围）的情况，避免拿到一个无意义的滑杆值。
+
+        严格说这个信号在多数情况下与 ``positionChanged`` 重复，但解码器对某些格式（VBR MP3）会在播到中途才确定总长，那时只有这个信号会发。
+        """
         position = int(
             self.player_bar.progress.value() if self.player_bar.progress.maximum() else 0
         )
@@ -578,6 +661,12 @@ class MainWindow(QMainWindow):
             self.mini_player.set_position(position, int(duration))
 
     def _on_player_error(self, message: str) -> None:
+        """引擎报错：写日志、更新状态提示、必要时走「设备丢失」流程。
+
+        ``if text`` 挡掉空消息：引擎可能发一个空字符串表示「错误但没细节」，往状态栏写空串等于把上一条有用提示擦掉。
+
+        设备丢失走单独分支（``_on_device_lost``）而不是就地处理：那个流程要做「回落系统默认设备 + 提示一次 + 不自动续播」，和普通报错完全不同。判据是**文本匹配**而非异常类型 —— 见 ``_is_device_lost_text`` 的说明（ui 层不 import player 的异常类）。
+        """
         text = str(message or "").strip()
         if text:
             self._append_log("ERROR", text)
@@ -603,12 +692,26 @@ class MainWindow(QMainWindow):
         )
 
     def _on_player_signal(self, _payload) -> None:
+        """信号路径快照变化 → 刷新面板。
+
+        参数不用（``_payload``）：快照的权威来源是 ``bridge.poll_now()``，而不是信号携带的那份 —— 后者可能与此时此刻的引擎状态差一拍。统一走 ``_refresh_signal_panel`` 这一个入口，避免两条路径产生分歧。
+        """
         self._refresh_signal_panel()
 
     def _on_player_queue(self, _length: int) -> None:
+        """队列长度变化 → 同步播放行标记与上/下一首的可用性。
+
+        参数 ``_length`` 不用：``_refresh_queue_panel`` 直接读模型里的曲目数，比信任信号带的长度更可靠（队列并入主表格后，「队列长度」与「表格行数」本来就是同一件事）。
+        """
         self._refresh_queue_panel()
 
     def _on_player_busy(self, busy: bool) -> None:
+        """引擎忙碌状态变化 → 灰置播放相关控件（主条 + 迷你条）。
+
+        ``not bool(busy)``：忙碌时禁用。这是**唯一**在批处理期间禁止播放的闸门 —— 解码与写标签同时抢磁盘会让两边都变慢，而写标签中途被打断更危险。
+
+        两个条都要同步：用户可能在迷你条上点播放，那里也必须灰掉。
+        """
         self.player_bar.set_playback_enabled(not bool(busy))
         if getattr(self, "mini_player", None) is not None:
             self.mini_player.set_playback_enabled(not bool(busy))
@@ -1069,10 +1172,15 @@ class MainWindow(QMainWindow):
         self.model.set_playing(None)
 
     def player_next(self) -> None:
+        """下一首（快捷键 / 菜单 / 播放条三处共用）。
+
+        ``_player_ready()`` 先判：播放功能可能被设置关闭（如纯标签编辑场景），此时按键不该有任何反应，也不该报错。
+        """
         if self._player_ready():
             self.player_bridge.next()
 
     def player_prev(self) -> None:
+        """上一首。为什么用 ``prev`` 而不是 ``previous``：引擎与 T04 的接口都写作 ``prev``，这里保持一致，两个名字在 ``PlayQueue`` 里是同义别名。"""
         if self._player_ready():
             self.player_bridge.prev()
 
@@ -1178,6 +1286,14 @@ class MainWindow(QMainWindow):
     # ---- 播放条 / 面板回调 ----
 
     def _on_volume_dragged(self, db: float) -> None:
+        """用户拖动音量滑杆 → 立即生效（并自动解开「旁路」）。
+
+        **旁路是默认值，不是功能锁**：设置里 ``playback_volume_mode`` 默认 ``bypass``（0 dB 直通，位完美取向）。用户一旦拖到非 0 dB，说明他明确要求软件音量生效 —— 此时自动切到 ``software``，否则「拖了没反应」比不给拖更糟。
+
+        切模式后要把新值回写给主条与迷你条（``set_volume_mode``），否则下次打开设置面板会看到下拉框还是「旁路」。
+
+        末尾 ``_refresh_signal_panel()``：音量模式是信号链上的一级，旁路/软件增益的画法不同，必须立即重绘。
+        """
         self.settings.playback_volume_db = float(db)
         # 旁路是「默认值」，不是「功能锁」：用户拖音量 = 明确要求软件音量生效。
         # 引擎 set_volume 直接读 settings.playback_volume_mode，改完立即生效。
@@ -1202,6 +1318,12 @@ class MainWindow(QMainWindow):
         self._refresh_signal_panel()
 
     def _on_mode_changed(self, mode: str) -> None:
+        """播放模式变化 → 存设置、下发给引擎、同步两个条与状态栏。
+
+        ``applied = self.player_bridge.set_mode(mode)`` 用**返回值**回写界面，而不是用传进去的 ``mode``：引擎可能因当前队列为空/只有一首而把 ``shuffle`` 降级成 ``sequential``。界面必须显示实际生效的那个，否则会出现「显示随机但播的顺序」。
+
+        ``i18n.tr(f"pl_mode_{applied}")`` 动态拼键：四种模式的键名是规则生成的，手写四个分支只会更容易漏。
+        """
         self.settings.playback_mode = str(mode)
         applied = self.player_bridge.set_mode(mode)
         self.player_bar.set_mode(applied)
@@ -1224,6 +1346,10 @@ class MainWindow(QMainWindow):
 
     def _on_bar_collapsed(self, collapsed: bool) -> None:
         # 折叠状态存 Settings（会话内生效；Settings 暂无专属字段，见 T04 回报）
+        """播放条折叠状态变化。
+
+        ``setattr(self.settings, "playback_bar_collapsed", ...)`` 而不是直接赋值：``Settings`` 目前**没有**这个专属字段（T04 已回报），用 ``setattr`` 会动态挂一个属性。这样做的好处是「会话内生效」且不会因为字段缺失而 ``AttributeError``；代价是它不会被 ``save()`` 持久化 —— 所以下一行同时把 ``playback_bar_visible`` 置真（那个字段是存在的）。
+        """
         setattr(self.settings, "playback_bar_collapsed", bool(collapsed))
         self.settings.playback_bar_visible = True
 
@@ -1237,15 +1363,33 @@ class MainWindow(QMainWindow):
             self._refresh_signal_panel()
 
     def toggle_signal_panel(self) -> None:
+        """切换信号路径面板显隐（``set_signal_panel_visible`` 的反向包装）。
+
+        单独留一个无参方法是因为菜单动作与快捷键都要求「无参回调」；而显隐逻辑必须只有一处，所以这里只算新状态，动作全交给上面那个方法。
+        """
         self.set_signal_panel_visible(not self.player_signals.isVisible())
 
     def _on_eq_gains(self, gains) -> None:
+        """EQ 各段增益变化 → 存设置、下发引擎、刷信号路径。
+
+        ``[float(value) for value in (gains or [])]`` 强制转浮点：面板可能传出 numpy 的标量类型（``np.float32``），直接存进 ``Settings`` 会让它无法 JSON 序列化，到 ``save()`` 时才炸 —— 那时已经离现场很远了。
+
+        EQ 增益不判断是否旁路就直接下发：引擎侧自己会在旁路/DoP/严格独占时忽略它。UI 层不该重复实现那套规则（重复实现必然分叉）。
+        """
         values = [float(value) for value in (gains or [])]
         self.settings.playback_eq_gains = values
         self.player_bridge.set_eq_gains(values)
         self._refresh_signal_panel()
 
     def _on_eq_enabled(self, enabled: bool) -> None:
+        """EQ 开关变化，并在打开时**顺带解开全局 DSP 直通**。
+
+        ``playback_dsp_bypass`` 为真时整条 DSP 链被旁路，此时打开 EQ 是「开了没效果」—— 注释里那句「比不给开更糟」是关键：
+        用户会以为 EQ 坏了、或者以为自己的耳机没问题，而真相只是一个没人告诉他的全局开关。
+        所以这里自动解旁路并记一条 INFO 日志（让用户知道发生了什么）。
+
+        关闭 EQ 时**不**自动恢复旁路：用户可能是为了对比效果而临时关掉，自动改回去会让 A/B 对比失效。
+        """
         enabled = bool(enabled)
         self.settings.playback_eq_enabled = enabled
         self.player_bridge.set_eq_enabled(enabled)
@@ -1367,6 +1511,10 @@ class MainWindow(QMainWindow):
         self._apply_ui_opacity(value, persist=True)
 
     def toggle_eq_panel(self) -> None:
+        """切换 EQ 面板显隐（面板是独立非模态窗口）。
+
+        先判 ``isVisible()`` 再决定 hide 还是 show：``eq_dialog`` 一旦创建就不会销毁（复用同一个实例），所以「已存在但隐藏」和「还没创建」是两种不同状态，不能只判 ``is None``。
+        """
         if self.eq_dialog is not None and self.eq_dialog.isVisible():
             self.eq_dialog.hide()
             return
@@ -1445,6 +1593,20 @@ class MainWindow(QMainWindow):
         self.table.setFocus(Qt.OtherFocusReason)
 
     def _track_by_payload(self, data: dict):
+        """把引擎事件里的曲目 payload 映射回列表里的 ``Track`` 对象（找不到返回 ``None``）。
+
+        **必须先比路径、再比 CUE 轨号**，两轮而不是一轮：
+        同一个整轨 FLAC 展开成 12 首后，12 个 ``Track`` 的 ``path`` 完全相同。只比路径会返回第一条 —— 表现为「播第 5 首、表格高亮第 1 首」。
+
+        ``cue_seq`` 的取法有两个兼容分支：
+
+        * payload 带 ``cue_sequence`` → 用它精确比；
+        * 不带 → 直接返回第一个路径匹配项。这是**非 CUE 文件**的正常路径，此时路径就是唯一标识（也就没有歧义）。
+
+        ``getattr(entry, "sequence", getattr(entry, "index", -1))`` 双层 ``getattr``：``CueTrack`` 的序号字段历史上叫过两个名字，两种都要认。
+
+        ``import Path as _P`` 局部导入并起别名：避免与本模块里可能存在的 ``Path`` 用法冲突，也让这段「只在这里用一次」的导入不外泄。
+        """
         path = str(data.get("path") or "")
         if not path:
             return None
@@ -1468,6 +1630,15 @@ class MainWindow(QMainWindow):
         return None
 
     def _row_of_track(self, track: Track) -> int:
+        """找 ``Track`` 在源模型里的行号（找不到 ``-1``）。
+
+        **两轮查找**：
+
+        1. 先按**对象身份**（``is``）比 —— 最快、最准，覆盖绝大多数情况（表格里的对象就是这个对象）；
+        2. 再按「路径 + CUE 实体身份」比 —— 覆盖「对象被复制过」的情况（比如撤销栈、右键菜单取出的一份引用）。
+
+        第二轮用 ``getattr(t, "cue_track_entry", None) is ...`` 比**对象身份**而不是比序号：``CueTrackEntry`` 在同一个 ``CueSheet`` 里是唯一实例，身份比较比取值比较更便宜也更不会错（序号字段名有历史包袱）。
+        """
         for i, t in enumerate(self.model.tracks()):
             if t is track:
                 return i
@@ -1479,6 +1650,10 @@ class MainWindow(QMainWindow):
         return -1
 
     def _on_queue_activated(self, index: int) -> None:
+        """在主表格里双击/回车某行 → 从该行起播（队列即列表）。
+
+        ``play_index`` 返回 ``False`` 说明该行在队列里的对象已失效（列表被改动过但队列还没同步）。此时记一条 WARNING 让用户知道「点了但没播」的原因，而不是静默无反应。
+        """
         if not self._player_ready():
             self._append_log("WARNING", i18n.tr("播放功能已关闭"))
             return
@@ -1486,10 +1661,18 @@ class MainWindow(QMainWindow):
             self._append_log("WARNING", i18n.tr("该项已不可用，已跳过"))
 
     def _on_queue_remove(self, index: int) -> None:
+        """从队列移除一项（不删磁盘、不影响列表）。
+
+        调用后必刷 ``_refresh_queue_panel``：移除会让后续项整体前移，当前播放行的高亮与上/下一首的可用性都得重算。
+        """
         self.player_bridge.remove_index(int(index))
         self._refresh_queue_panel()
 
     def _on_queue_clear(self) -> None:
+        """清空队列（**不**清主表格里的曲目）。
+
+        注释与日志里都强调这点：队列清空后表格还在，用户可能以为「清空队列」会把曲目一起扔掉。日志里明确写「队列已清空」而不是「已清空」。
+        """
         self.player_bridge.clear_queue()
         self._refresh_queue_panel()
         self._append_log("INFO", i18n.tr("队列已清空"))
@@ -1512,88 +1695,205 @@ class MainWindow(QMainWindow):
         return None
 
     def _build_action_bar(self) -> QWidget:
+        """功能区：按语义切成 8 个竖列分区，每列最多 2 个按钮。
+
+        为什么不再横排成一两行
+        ----------------------
+        原来 15 个按钮挤在两行里，靠 `addStretch` 和竖线分隔，视觉上没有层级：
+        「添加文件」和「清理假无损」看起来同等重要，用户每次都要重新找；
+        而且德/俄/法语的长文案会把行撑开、把右侧按钮挤到下一行，布局随语言漂移。
+
+        为什么是 8 列 × 每列 ≤2 个
+        -------------------------
+        列高由**按钮最多的那一列**决定，而纵向预算是硬约束：
+
+        * 原两行横排 = 74 px，1040×720 最小窗下表格可见 3 行（既有回归基线）；
+        * 每列 5 个（4 列方案）= 236 px，表格只剩 1 行 —— 完全不可用；
+        * 每列 3 个（6 列方案）= 117 px，实测表格掉到 2 行，踩破基线；
+        * 每列 2 个（本方案）= 81 px，表格 3 行保住，且只比原版多 7 px。
+
+        临界点实测：功能区 > 102 px 时 1040×720 下少一行可见（见模块级
+        ``MIN_ACTION_BAR_HEIGHT_OK``）；「≤2 个按钮」是唯一既能竖排分区、
+        又不吃掉表格行的分法。当前实际高度 85 px，留 17 px 余量。
+
+        左右分组
+        --------
+        前七列（导入/列表/歌单/处理/写入/检查/清理）都是「对曲库做事」，贴左成组；
+        「视图」列（更多/侧栏）是全局辅助入口，靠带最小宽度的弹性留白顶到最右。
+        这样右侧那片常被浪费的空白有了用途，两类按钮也在物理上分开。
+        """
         bar = QWidget()
-        outer = QVBoxLayout(bar)
+        outer = QHBoxLayout(bar)
         outer.setContentsMargins(0, 0, 0, 0)
         outer.setSpacing(6)
 
-        # 第一行：文件操作 + 批处理主流程
-        top = QHBoxLayout()
-        top.setContentsMargins(0, 0, 0, 0)
-        top.setSpacing(8)
-
+        # ---- 第 1 列：导入 ----
         self.btn_add_files = self._button(i18n.tr("add_files"), self.add_files, ghost=True, i18n_key="add_files")
         self.btn_add_folder = self._button(i18n.tr("add_folder"), self.add_folder, ghost=True, i18n_key="add_folder")
+        outer.addWidget(
+            self._action_column(
+                "action_col_import", (self.btn_add_files, self.btn_add_folder)
+            )
+        )
+
+        # ---- 第 2 列：列表（对"当前列表"增删，不碰磁盘）----
         self.btn_remove = self._button(i18n.tr("remove"), self.remove_selected, ghost=True, i18n_key="remove")
-        for btn in (self.btn_add_files, self.btn_add_folder, self.btn_remove):
-            top.addWidget(btn)
-
-        top.addWidget(self._vline())
-
-        # 「清空列表」放回工具栏（一键全自动左侧）
         self.btn_clear = self._button(i18n.tr("clear"), self.clear_all, ghost=True, i18n_key="clear")
         self.btn_clear.setToolTip("清空当前列表（不删除磁盘文件）")
+        outer.addWidget(
+            self._action_column(
+                "action_col_list", (self.btn_remove, self.btn_clear)
+            )
+        )
+
+        # ---- 第 3 列：播放列表（独立成列：它是"长期资产"，不是一次性操作）----
         self.btn_playlist = self._button(
             i18n.tr("ui_playlist"), self.open_playlists, ghost=True, i18n_key="ui_playlist"
         )
         self.btn_playlist.setToolTip("保存 / 载入自定义播放列表；上次播放的列表会在启动时自动恢复")
+        outer.addWidget(
+            self._action_column("action_col_playlist", (self.btn_playlist,))
+        )
+
+        # ---- 第 4 列：处理（主流程，主按钮在此）----
         self.btn_auto = self._button(i18n.tr("auto"), self.run_auto, i18n_key="auto")
         self.btn_auto.setObjectName("primary")
         self.btn_auto.setToolTip("匹配 → 补全 → 清理水印 → 写标签 → 歌词（按当前参数）")
+        self.btn_local = self._button(i18n.tr("local_only"), self.run_local_only, ghost=True, i18n_key="local_only")
+        self.btn_local.setToolTip("不联网：清理水印、补全空白字段、写标签、重命名")
+        outer.addWidget(
+            self._action_column(
+                "action_col_process", (self.btn_auto, self.btn_local)
+            )
+        )
+
+        # ---- 第 5 列：写入（落盘与中止，都是"对处理结果的动作"）----
         self.btn_save_all = self._button(i18n.tr("save_all"), self.confirm_save_all, i18n_key="save_all")
         self.btn_save_all.setObjectName("success")
         self.btn_save_all.setToolTip("把列表里所有未写入的标签变更确认并保存到磁盘（会二次确认）")
-        self.btn_local = self._button(i18n.tr("local_only"), self.run_local_only, ghost=True, i18n_key="local_only")
-        self.btn_local.setToolTip("不联网：清理水印、补全空白字段、写标签、重命名")
         self.btn_stop = self._button(i18n.tr("stop"), self.stop, ghost=True, i18n_key="stop")
         self.btn_stop.setEnabled(False)
-        top.addWidget(self.btn_clear)
-        top.addWidget(self.btn_playlist)
-        top.addWidget(self.btn_auto)
-        top.addWidget(self.btn_save_all)
-        top.addStretch(1)
-        outer.addLayout(top)
+        outer.addWidget(
+            self._action_column(
+                "action_col_write", (self.btn_save_all, self.btn_stop)
+            )
+        )
 
-        # 第二行：分析/清理与辅助入口。俄/法/德等长文案不会再被压窄
-        bottom = QHBoxLayout()
-        bottom.setContentsMargins(0, 0, 0, 0)
-        bottom.setSpacing(8)
-        bottom.addWidget(self.btn_local)
-        bottom.addWidget(self.btn_stop)
-        bottom.addWidget(self._vline())
-
+        # ---- 第 6 列：检查（分析类，不动文件）----
+        self.btn_dedup = self._button(
+            i18n.tr("dedup"), self.run_dedup, ghost=True, i18n_key="dedup"
+        )
+        self.btn_dedup.setObjectName("primary")
+        self.btn_dedup.setToolTip(i18n.tr("dedup_tip_recycle") + "（Ctrl+Shift+U）")
         self.btn_auth = self._button(i18n.tr("auth"), self.run_authenticity, ghost=True, i18n_key="auth")
         self.btn_auth.setToolTip("频谱分析判定是否真无损（需解码，速度约 0.3~1 秒/首）")
+        outer.addWidget(
+            self._action_column(
+                "action_col_check", (self.btn_dedup, self.btn_auth)
+            )
+        )
+
+        # ---- 第 7 列：清理（两个危险操作，位置固定、远离主流程）----
         self.btn_cleanup = self._button(i18n.tr("cleanup"), self.run_cleanup, ghost=True, i18n_key="cleanup")
         self.btn_cleanup.setObjectName("danger")
         self.btn_cleanup.setToolTip("把判定为假无损/可疑的文件移入回收站或隔离区（Ctrl+Shift+D）")
         self.btn_delete_selected = self._button(
-            "删除选中", self.delete_selected_from_disk, ghost=True, i18n_key="删除选中"
+            i18n.tr("delete_selected"), self.delete_selected_from_disk, ghost=True,
+            i18n_key="delete_selected",
         )
         self.btn_delete_selected.setObjectName("danger")
         self.btn_delete_selected.setToolTip(
             "把选中的音频文件移入系统回收站（Shift+Delete；正在播放的文件不允许删除）"
         )
-        bottom.addWidget(self.btn_auth)
-        bottom.addWidget(self.btn_cleanup)
-        bottom.addWidget(self.btn_delete_selected)
+        outer.addWidget(
+            self._action_column(
+                "action_col_danger", (self.btn_cleanup, self.btn_delete_selected)
+            )
+        )
 
-        bottom.addStretch(1)
+        # ---- 留白：把「视图」列顶到右边缘 ----
+        # 前七列是"对曲库做事"，逻辑上一组、贴左；「更多 / 侧栏」是全局辅助入口，
+        # 和主流程不是同类，放在最右、与左侧拉开距离，才不会被当成流程的一环。
+        # 留白放在这里而不是末尾：末尾留白会让八列全贴左，右侧大片空白却没人用。
+        #
+        # 用带最小宽度的 spacer 而不是裸 addStretch：裸 stretch 的最小宽是 0，
+        # 俄/法语在 1040 窄窗下会把两组压到只剩 6px（就是布局 spacing），
+        # 视觉上等于没分组。给一个 24px 下限，保证"左右分明"在任何语言下都成立。
+        outer.addWidget(self._action_gap())
 
+        # ---- 第 8 列：视图/工具（贴右，不参与左侧功能流）----
         self.btn_more = self._button(i18n.tr("more"), self._show_more_menu, ghost=True, i18n_key="more")
         self.btn_more.setToolTip("重命名预览、导出报表、隔离区、关于")
         self.btn_more.setMenu(self._build_more_menu())
-        bottom.addWidget(self.btn_more)
-
         # 窄屏救星：收起参数面板，表格独占整宽
         self.btn_toggle_panel = self._button(i18n.tr("sidebar"), self.toggle_settings_panel, ghost=True, i18n_key="sidebar")
         self.btn_toggle_panel.setCheckable(True)
         self.btn_toggle_panel.setToolTip("显示 / 隐藏右侧参数面板（Ctrl+P）")
-        bottom.addWidget(self.btn_toggle_panel)
-        outer.addLayout(bottom)
+        outer.addWidget(
+            self._action_column(
+                "action_col_view", (self.btn_more, self.btn_toggle_panel)
+            )
+        )
+
         return bar
 
+    @staticmethod
+    def _action_gap(minimum: int = 24) -> QWidget:
+        """功能区左右两组之间的弹性留白，带最小宽度。
+
+        宽度策略：Expanding 吃掉所有富余（把右侧组推到最右），
+        minimumWidth 兜住下限（窄窗下仍能看出左右分组）。
+        """
+        gap = QWidget()
+        gap.setObjectName("actionGap")
+        gap.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+        gap.setMinimumWidth(minimum)
+        return gap
+
+    def _action_column(self, title_key: str, buttons: tuple) -> QWidget:
+        """把一个按钮组包成带小标题的竖列。
+
+        标题用极淡的次级文字色 + 10 px，视觉上明显弱于按钮文字 ——
+        它只是分区标签，不该和操作抢注意力。
+
+        列内按钮 ``QSizePolicy`` 横向 Expanding，宽度由本列最长文案决定；
+        不同列宽不等是刻意的：硬拉成等宽会让德语「Dateien hinzufügen」
+        这类长词被截断。``Maximum`` 保证不抢邻居空间，纵向 ``Expanding``
+        让 2 个按钮的列与 3 个按钮的列等高（底边不参差）。
+        """
+        box = QFrame()
+        box.setObjectName("actionColumn")
+        box.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Expanding)
+
+        col = QVBoxLayout(box)
+        col.setContentsMargins(6, 4, 6, 4)
+        col.setSpacing(3)
+
+        label = QLabel(i18n.tr(title_key))
+        label.setObjectName("actionColTitle")
+        self._i18n_labels[label] = title_key
+        col.addWidget(label)
+
+        for btn in buttons:
+            btn.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+            col.addWidget(btn)
+        # 多出来的高度全部塞到底部留白：按钮始终贴着标题、顶部对齐
+        col.addStretch(1)
+        return box
+
     def _build_more_menu(self) -> QMenu:
+        """建「更多」下拉菜单（播放 / 处理 / 工具 / 语言 / 主题 / 关于）。
+
+        **播放子菜单放在最前**：R8 约束是「不新增工具栏按钮」，所有播放相关操作只能从这里与播放条进 —— 把它们放在菜单顶部，让「找不到播放控制」的成本最低。
+
+        模式子菜单的标题用 ``pl_mode_sequential``（当前模式名）而不是「播放模式」：菜单标题本身就是状态指示，用户不用展开就能知道现在是什么模式。
+
+        ``lambda _checked=False, k=key: ...`` 的默认参数写法是必需 —— 闭包捕获循环变量，不绑 ``k`` 会让所有动作都用最后一个 key。``_checked`` 是为 ``triggered(bool)`` 的信号签名占位。
+
+        语言与主题子菜单全部用 ``setCheckable`` + ``toggled`` 的**单选**模式：``toggled`` 只在状态真的变化时发，所以「取消勾选的旧项」不会触发一次多余的应用。
+
+        主题项带 ``_theme_swatch`` 色块图标：五种主题的名字（暗夜/浅色/黑胶…）不如一块真实配色的斜向渐变直观。
+        """
         menu = QMenu(self)
 
         # ---- 播放子菜单（R8：不新增工具栏按钮，入口只在这里与播放条）----
@@ -1625,6 +1925,7 @@ class MainWindow(QMainWindow):
         self.action_rename = menu.addAction("重命名预览…", self.rename_preview)
         self.action_report = menu.addAction("导出处理报表…", self.export_report)
         menu.addAction("曲库体检…", self.open_health)
+        menu.addAction("一键去重…", self.run_dedup)
         menu.addAction("批量导出封面…", self.export_covers)
         menu.addAction("生成文件夹封面", self.run_folder_covers)
         menu.addSeparator()
@@ -1683,12 +1984,23 @@ class MainWindow(QMainWindow):
         return QIcon(pixmap)
 
     def toggle_settings_panel(self) -> None:
+        """显隐右侧面板（详情 / 参数页签）。
+
+        ``btn_toggle_panel.setChecked(visible)`` 同步按钮的勾选态：这个按钮是 ``checkable`` 的，不同步会让按钮显示「已按下」而面板其实已隐藏 —— 反过来也一样。界面上的开关必须是同一个状态的两个视图。
+        """
         visible = not self.right_tabs.isVisible()
         self.right_tabs.setVisible(visible)
         self.btn_toggle_panel.setChecked(visible)
 
     def _button(self, text: str, slot, ghost: bool = False, i18n_key: str = "") -> QPushButton:
-        btn = QPushButton(text)
+        """工具栏按钮工厂。
+
+        用 ``ElidedPushButton`` 而非裸 ``QPushButton``：功能区是八列并列，
+        俄/法语在窄窗下会超过可用宽度，裸按钮会把「Добавить файл」硬裁掉
+        半个字母，而 ElidedPushButton 画成「Добавить файл…」并保留完整
+        tooltip（详情见 ``ui/widgets.py``）。
+        """
+        btn = ElidedPushButton(text)
         btn.setCursor(Qt.PointingHandCursor)
         btn.setFixedHeight(34)
         if ghost:
@@ -1696,16 +2008,16 @@ class MainWindow(QMainWindow):
         btn.clicked.connect(slot)
         if i18n_key:
             self._i18n_buttons[btn] = i18n_key
+            btn.setToolTip(i18n.tr(i18n_key))
         return btn
 
-    @staticmethod
-    def _vline() -> QFrame:
-        line = QFrame()
-        line.setObjectName("vLine")
-        line.setFixedSize(1, 20)
-        return line
-
     def _build_stat_row(self) -> QHBoxLayout:
+        """建统计卡片行（总数 / 无损 / 疑似假 / 已处理 / 待复核 …）。
+
+        ``specs`` 是 ``(键, i18n 键, 颜色语义)`` 三元组：颜色用语义名（``fg`` / ``cyan`` / ``bad`` / ``ok`` / ``warn``）而不是色值，因为同一张卡片在五种主题下的实际色不同 —— 语义名到色值的映射在 ``theme`` 里，切主题时卡片会跟着换。
+
+        ``self._stat_cards`` 同时是一个**注册表**：``_refresh_stats`` 靠它按 key 找卡片更新数字，``_i18n_stat_keys`` 则是 ``apply_language`` 重刷标题的依据。两个 dict 分开存，是因为「改数字」与「改标题」的触发时机完全不同。
+        """
         row = QHBoxLayout()
         row.setSpacing(8)
         specs = [
@@ -1727,6 +2039,31 @@ class MainWindow(QMainWindow):
         return row
 
     def _build_table_area(self) -> QWidget:
+        """构建列表区：搜索框 + 两个开关 + 规格下拉 + 判定胶囊 + 表格 + 空状态层。
+
+        搜索框直接接 ``proxy.set_text`` 而不是自己遍历 model —— 过滤逻辑全部收在
+        代理模型里，model 保持完整数据集，翻页/排序/去重都不受影响。
+
+        「只看无损」「只看问题」两个复选框与下面的判定胶囊是**不同维度**的筛选：
+        复选框是粗筛（有无问题），胶囊是针对鉴定结论的精确分组，两者在代理模型里
+        是 AND 关系，所以不能合并成一个控件。
+
+        规格下拉按采样率 / 位深 / DSD 分成 9 项。``176.4k+`` 用 ``sr_hi`` 这个区段键
+        而不是具体数值，是因为高频 PCM 从 176.4k 到 384k 再到 DSD 都要归到「高规格」，
+        逐值枚举会漏。
+
+        判定胶囊用 ``QButtonGroup`` 的 exclusive 保证单选，但点击回调不读 ``checked``
+        参数而用 lambda 绑定 key —— ``setChecked(True)`` 同样会发 ``clicked``，读参数
+        在程序化设置时会拿到错误的值。列宽优先从 ``settings`` 恢复；``max(24, initial)``
+        是防御：旧配置里可能存了 0 或负数（列被拖到极限），直接用会让列彻底消失。
+
+        ``STRETCH_COLUMN`` 单独设成 ``Stretch`` 而不是只开 ``stretchLastSection``：
+        后者只在最后一列是窄列时才不留空白，而这里最后一列是宽度可变的备注列，
+        必须让「标题」列吃掉剩余宽度才不会在右侧留一片空。
+
+        空状态层挂在 ``table.viewport()`` 上而不是 table 上：挂 table 会被表头与
+        滚动条盖住，而且会参与布局把表格挤小。
+        """
         area = QWidget()
         layout = QVBoxLayout(area)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -1849,6 +2186,17 @@ class MainWindow(QMainWindow):
         return area
 
     def eventFilter(self, obj, event):  # noqa: N802
+        """应用级事件过滤器：表格视口重排 + 空格键播放。
+
+        两条职责混在一起是因为它们都需要「拿到全局事件」：视口 ``Resize`` 要同步
+        空状态层几何（Qt 没有为 viewport 提供 resize 信号）；空格键必须走应用级
+        过滤器 —— ``QTableView`` 把空格当「切换选中」，``QShortcut`` 又抢不过
+        正在聚焦的输入框，只有在这里判断焦点控件身份，才能做到「表格里按空格播歌、
+        搜索框里按空格打空格」。
+
+        ``isActiveWindow()`` 与 ``_space_should_play`` 两个条件缺一不可：前者防止
+        迷你条/托盘窗口在后台时抢走别的程序的空格，后者防止在输入框里打字触发播放。
+        """
         if obj is self.table.viewport() and event.type() == QEvent.Resize:
             self.empty_state.setGeometry(self.table.viewport().rect())
         # 空格 = 播放/暂停。走应用级过滤器是因为 QTableView 会把空格当成
@@ -1984,6 +2332,12 @@ class MainWindow(QMainWindow):
         return bottom
 
     def _toggle_log(self) -> None:
+        """折叠 / 展开运行日志，只隐藏文本区、保留标题行与两个按钮。
+
+        按钮文案跟随 ``isVisible()`` 的实际结果而不是对旧文案取反：日志区还可能
+        被底部三栏的拖动或「清空」等操作间接改可见性，按事实说话才不会出现
+        「按钮写着展开但日志已经在显示」。
+        """
         visible = not self.log_view.isVisible()
         self.log_view.setVisible(visible)
         self.btn_log_toggle.setText(
@@ -1991,6 +2345,18 @@ class MainWindow(QMainWindow):
         )
 
     def _init_shortcuts(self) -> None:
+        """集中注册全部快捷键（17 个），并装上空格键所需的应用级过滤器。
+
+        撤销（Ctrl+Z）挂在 ``self.table`` 且用 ``WidgetWithChildrenShortcut``，
+        而不是挂在窗口上：窗口级会连设置面板的输入框一起吃掉，用户在参数输入框里
+        按 Ctrl+Z 想撤销打字却变成撤销标签编辑。
+
+        ``Ctrl+E`` 保持「编辑标签」、均衡器改用 ``Ctrl+Shift+E``：双击编辑迁移到
+        ``Ctrl+E`` 后若把 EQ 留在原键位上，老用户的手指记忆会被改掉（TC-GUI-05）。
+
+        末尾 ``installEventFilter(self)`` 是空格键播放的**必要条件** —— 少了这行，
+        ``eventFilter`` 里那段判断永远不会被调用，空格就没有任何效果。
+        """
         QShortcut(QKeySequence.Open, self, self.add_folder)
         QShortcut(QKeySequence.Delete, self, self.remove_selected)
         QShortcut(QKeySequence("Shift+Delete"), self, self.delete_selected_from_disk)
@@ -2072,6 +2438,16 @@ class MainWindow(QMainWindow):
         self._sync_table_min_height()
 
     def resizeEvent(self, event) -> None:  # noqa: N802
+        """窗口尺寸变化：底部三栏高度自适应 + 表格下限重算。
+
+        立刻算一次是为了响应快（拖动过程中即时跟随），再排一次 0 延时重算是为了
+        正确：``resizeEvent`` 触发时子布局往往还没按新尺寸重排，此刻量到的父容器
+        高度仍是旧值，会把偏高的下限写回去、继续裁切。事件循环下一拍几何稳定后
+        再量才是真值。
+
+        ``QTimer`` 用惰性创建 + ``setSingleShot``：resize 事件在拖拽时每秒几十次，
+        每次都 new 一个 timer 会不断产生垃圾对象。
+        """
         super().resizeEvent(event)
         # 立即先算一次（响应快），再排一次 0 延时重算：resizeEvent 触发时
         # 子布局可能还没按新尺寸重排，立刻量到的父容器高度是旧值（会残留
@@ -2087,6 +2463,19 @@ class MainWindow(QMainWindow):
         timer.start()
 
     def showEvent(self, event) -> None:  # noqa: N802
+        """窗口显示：补做三件必须在窗口可见后才能生效的初始化。
+
+        三件事都用 ``_xxx_done`` 标记做成「只做一次」：``showEvent`` 会在最小化
+        还原、从托盘唤回、切换迷你条时反复触发，重复执行会反复弹独占提示、
+        反复重建标题栏句柄。
+
+        整窗透明度必须在这里再应用一次 —— 个别平台在 ``show()`` 之前设置会被丢弃，
+        重设是幂等的，没有副作用。
+
+        ``player_bridge.start()`` 也是幂等调用，放在这里是为了覆盖「启动时窗口
+        被隐藏、用户从托盘唤回」这条路径：那时构造期的 start 可能已经因窗口不可见
+        而空转。
+        """
         super().showEvent(event)
         # 个别平台在 show() 之前设置的整窗透明度会被丢掉，这里再应用一次（幂等）
         self._apply_ui_opacity(self._stored_ui_opacity())
@@ -2152,6 +2541,15 @@ class MainWindow(QMainWindow):
                 self._append_log("WARN", f"保存独占说明状态失败：{exc}")
 
     def hideEvent(self, event) -> None:  # noqa: N802
+        """窗口隐藏：**刻意什么都不做**，尤其不停播放轮询。
+
+        最小化、隐藏到托盘、切到迷你条都会走到这里。``engine.poll()`` 是 EOF 自动
+        续播、队列推进、state / track / position 事件回传界面的唯一通道，停掉它
+        用户感知到的就是「最小化之后播放失效」。
+
+        轮询本身只是每 100 ms 读一次快照，开销可以忽略，没有性能理由停它。
+        这里保留空实现是为了把「为什么不停」写在代码现场，避免后人以为是漏写。
+        """
         super().hideEvent(event)
         # 最小化 / 隐藏到托盘 / 切到迷你条时**绝不**停轮询：
         # engine.poll() 是 EOF 自动续播、队列推进、state/track/position 事件
@@ -2161,6 +2559,14 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------ 导入
 
     def add_files(self) -> None:
+        """文件对话框导入音频文件。
+
+        ``last_folder`` 取首个文件的父目录：多选时用户通常从同一个目录里挑，
+        下次打开对话框就能落回原地，比记住「上次选的最后一个目录」更符合直觉。
+
+        这里不直接读文件，一律走 ``_start_scan`` —— 标签解析、CUE 展开、SACD ISO
+        探测都重，必须在工作线程里做，主线程只负责收集路径。
+        """
         files, _ = QFileDialog.getOpenFileNames(
             self,
             i18n.tr_text("选择音频文件"),
@@ -2172,6 +2578,7 @@ class MainWindow(QMainWindow):
             self._start_scan([Path(f) for f in files])
 
     def add_folder(self) -> None:
+        """目录对话框导入整个音乐文件夹（是否递归由设置里的开关决定）。"""
         folder = QFileDialog.getExistingDirectory(
             self, i18n.tr_text("选择音乐文件夹"), self.settings.last_folder or ""
         )
@@ -2180,6 +2587,15 @@ class MainWindow(QMainWindow):
             self._start_scan([Path(folder)])
 
     def _start_scan(self, paths: list[Path]) -> None:
+        """启动扫描线程，把路径展开成 Track 列表。
+
+        单实例守卫是必须的：``scan_worker`` 只保留一个引用，前一次还在跑时再启动
+        会把引用覆盖掉，旧线程的 ``finishedScan`` 仍然会打进来，导致列表重复插入
+        或统计错乱。
+
+        ``discovered`` 只更新状态栏文字、不逐条建行：一边扫一边往模型里塞行会让
+        表格在几万首歌时反复重排，用户看到的是一路抽搐的滚动条，而不是进度。
+        """
         if self.scan_worker is not None and self.scan_worker.isRunning():
             QMessageBox.information(self, "请稍候", "正在扫描上一批文件，请等待完成。")
             return
@@ -2209,6 +2625,21 @@ class MainWindow(QMainWindow):
         )
 
     def _on_scan_finished(self, tracks: list[Track]) -> None:
+        """扫描完成：先替换过期记录，再按路径去重后入库。
+
+        顺序不能反。旧版本把 SACD ISO 记成一行「不支持 / 失败」，重新导入时若直接
+        按路径去重，新展开的 12 条分轨会因为「同路径已存在」被全部丢掉，列表里
+        只剩那条旧的失败行 —— 用户看到的就是「重新导入没反应」。
+
+        因此先算出 ``stale``：同路径且（状态是失败/不支持，或旧行是尚未展开的整轨
+        而新结果已经展开出分轨），把它们移掉再走常规去重。
+
+        ``expanded_paths`` 只统计真的带 ``cue_track`` 的新条目，这样「整轨行 → 分轨行」
+        的替换有依据，而「分轨行 → 整轨行」不会被误替换。
+
+        自动对齐确认延到 ``QTimer.singleShot(0)``：立刻弹窗时表格还没画出这些行，
+        用户根本不知道自己在确认哪些文件的歌名。
+        """
         if not tracks:
             self._append_log("WARNING", "没有找到可导入的音频文件")
             self.status_hint.setText(i18n.tr_text("没有找到可导入的音频文件"))
@@ -2397,10 +2828,21 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------ 拖拽
 
     def dragEnterEvent(self, event) -> None:  # noqa: N802
+        """拖入：只接受带 URL 的拖拽（文件/文件夹），其余交给基类忽略。
+
+        不接受就返回，不调 ``acceptProposedAction`` —— Qt 靠这个决定光标显示成
+        「可放置」还是「禁止」，误接受文本拖拽会出现拖一段文字进来却提示可导入。
+        """
         if event.mimeData().hasUrls():
             event.acceptProposedAction()
 
     def dropEvent(self, event) -> None:  # noqa: N802
+        """放下：把本地文件与目录路径交给扫描线程。
+
+        只取 ``isLocalFile()`` 的 URL，网络位置（http/ftp/UNC 未挂载）一律丢弃：
+        ``Path`` 与后续的 mutagen 都处理不了这类地址，强行导入只会在扫描阶段
+        抛出一堆无法解释的错误。
+        """
         paths = [Path(u.toLocalFile()) for u in event.mimeData().urls() if u.isLocalFile()]
         if paths:
             self._start_scan(paths)
@@ -2409,6 +2851,15 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------ 批处理
 
     def run_auto(self) -> None:
+        """一键全自动：联网匹配 + 去水印 + 写标签 + 取歌词 + 重命名 + 文件夹封面。
+
+        每个 ``BatchOptions`` 字段都直接映射到设置面板里对应的开关，而不是在这里
+        另定一套策略 —— 用户在面板上关掉「自动重命名」，这里就必须不重命名，
+        两处各写一份迟早会不一致。
+
+        ``match_online`` 要求「联网总开关开」且「非离线模式」，两个条件分别对应
+        设置面板上的不同控件，缺一个都会让用户觉得「我明明关了联网它还在访问网络」。
+        """
         if not self._ensure_ready():
             return
         self._start_worker(
@@ -2423,6 +2874,11 @@ class MainWindow(QMainWindow):
         )
 
     def run_local_only(self) -> None:
+        """仅本地处理：不联网匹配，但保留本地歌词读取与写标签。
+
+        ``fetch_lyrics=True`` 是刻意保留的：同目录下的 ``.lrc`` 与内嵌歌词不需要
+        网络，用户选「仅本地」通常是不信任在线元数据，不是不想要本地已有的歌词。
+        """
         if not self._ensure_ready():
             return
         self._start_worker(
@@ -2482,6 +2938,11 @@ class MainWindow(QMainWindow):
         return track.working.cover != track.original.cover
 
     def _ensure_ready(self) -> bool:
+        """批处理前置检查：没有并发任务在跑，且列表非空。
+
+        两个条件都直接弹窗说明原因，而不是让按钮变灰 —— 手工处理时按钮是常亮的，
+        点了没反应比弹一句「已有任务在运行」更让人困惑。
+        """
         if self.worker is not None and self.worker.isRunning():
             QMessageBox.information(self, "请稍候", "已有任务在运行中。")
             return False
@@ -2493,6 +2954,17 @@ class MainWindow(QMainWindow):
     def _start_worker(
         self, options: BatchOptions, tracks: Optional[list[Track]] = None
     ) -> None:
+        """启动批处理线程，并把面板参数先落地。
+
+        开头三步 ``apply_to`` → ``save`` → ``mark_saved`` 不能省：面板上的修改默认
+        只标记「未保存」，若这里不先收进 ``settings``，线程读到的就是上一次保存的
+        旧配置 —— 表现为「我改了模板但它还是按老名字重命名」。
+
+        ``trackUpdated`` 连了两次：一次刷该行显示，一次刷统计卡。两个消费者各自
+        独立，合到一个槽里以后任一方出错会连累另一方。
+
+        ``tracks`` 参数允许只处理选中项，缺省才取全表。
+        """
         self.settings_panel.apply_to(self.settings)
         self.settings.save()
         self.settings_panel.mark_saved()
@@ -2527,11 +2999,20 @@ class MainWindow(QMainWindow):
         self.worker.start()
 
     def _set_running(self, running: bool) -> None:
+        """统一切换「有任务在跑」时的按钮与状态灯。
+
+        批处理互斥只禁止**新的起播**、不停正在播的曲目：用户按下「一键全自动」
+        不等于想把音乐静音，暂停属于过度打断（TC-GUI-22）。
+
+        六个按钮一起动是因为它们都会启动新的重任务，任何漏掉的一个都能违反
+        「同时只有一个 worker」这个前提。
+        """
         self.progress.setVisible(running)
         self.btn_auto.setEnabled(not running)
         self.btn_save_all.setEnabled(not running)
         self.btn_local.setEnabled(not running)
         self.btn_auth.setEnabled(not running)
+        self.btn_dedup.setEnabled(not running)
         self.btn_clear.setEnabled(not running)
         self.btn_stop.setEnabled(running)
         self.brand_bar.set_status(
@@ -2559,6 +3040,10 @@ class MainWindow(QMainWindow):
         if self.cover_worker is not None and self.cover_worker.isRunning():
             self.cover_worker.cancel()
             stopped.append("文件夹封面")
+        if self.dedup_worker is not None and self.dedup_worker.isRunning():
+            self.dedup_worker.cancel()
+            self._dedup_stopped = True
+            stopped.append("一键去重")
         if self.split_worker is not None and self.split_worker.isRunning():
             self.split_worker.cancel()
             self._split_stopped = True
@@ -2591,6 +3076,11 @@ class MainWindow(QMainWindow):
         )
 
     def _on_progress(self, index: int, total: int) -> None:
+        """批处理总进度（按曲目数计）。
+
+        ``setMaximum(max(1, total))``：``total`` 为 0 时 Qt 会把进度条切成
+        indeterminate 的来回跑马灯，看起来像卡死。
+        """
         self.progress.setMaximum(max(1, total))
         self.progress.setValue(index)
         self.status_hint.setText(
@@ -2598,6 +3088,11 @@ class MainWindow(QMainWindow):
         )
 
     def _on_write_progress(self, index: int, total: int) -> None:
+        """写盘阶段进度，与匹配阶段分开显示。
+
+        写标签比联网匹配慢得多，两个阶段共用一个进度条会让用户长时间停在
+        「90%」不动，误以为程序挂了。这里让写盘重新从 0 走到 100。
+        """
         self.progress.setMaximum(max(1, total))
         self.progress.setValue(index)
         self.status_hint.setText(
@@ -2605,6 +3100,7 @@ class MainWindow(QMainWindow):
         )
 
     def _on_cover_progress(self, index: int, total: int) -> None:
+        """文件夹封面生成进度（按待处理的文件夹数计）。"""
         self.progress.setMaximum(max(1, total))
         self.progress.setValue(index)
         self.status_hint.setText(
@@ -2612,14 +3108,32 @@ class MainWindow(QMainWindow):
         )
 
     def _on_cover_summary(self, summary) -> None:
+        """封面汇总文案，写完就只留在状态栏，不追加日志。
+
+        用 ``hasattr`` 兜底：汇总对象在正常路径上一定带 ``text()``，但测试里可能
+        传字符串进来，直接调用会抛 AttributeError 把整个信号链弄断。
+        """
         text = i18n.tr_text(summary.text()) if hasattr(summary, "text") else ""
         self.status_hint.setText(text)
 
     def _on_phase(self, name: str) -> None:
+        """阶段切换：更新状态灯文字并把进度归零。
+
+        必须归零。不同阶段的 ``total`` 含义完全不同（匹配按曲目、写盘按字段批次、
+        封面按文件夹），不归零就会出现「刚进入封面上传却已经满格」的错觉。
+        """
         self.brand_bar.set_status(i18n.tr_text(name), theme.CYAN)
         self.progress.setValue(0)
 
     def _on_finished(self, summary) -> None:
+        """批处理结束：复位按钮、整体刷新、清空模式标签。
+
+        ``refresh_all`` 而不是逐行刷新：批处理会改动曲目顺序之外的隐藏字段
+        （状态、变更列表、备注），逐行容易漏，全刷一次最省心也最快。
+
+        ``mode_label`` 是「联网模式 / 离线模式 / 确认保存」的临时标签，任务结束后
+        必须清掉，否则下一任务开始前会一直挂着上一次的模式名。
+        """
         self._set_running(False)
         self.model.refresh_all()
         self._refresh_stats()
@@ -2631,15 +3145,29 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------ 行操作
 
     def _selected_rows(self) -> list[int]:
+        """选中行的**源模型**行号列表。
+
+        必须 ``mapToSource``：表格显示的是代理模型的行号，中间隔着排序与筛选，
+        拿视图行号去索引 model 会操作到完全不相干的行。
+        """
         return [
             self.proxy.mapToSource(index).row()
             for index in self.table.selectionModel().selectedRows()
         ]
 
     def _selected_tracks(self) -> list[Track]:
+        """选中的 Track 对象列表（跳过取不到的空位）。"""
         return [t for t in (self.model.track_at(r) for r in self._selected_rows()) if t]
 
     def remove_selected(self) -> None:
+        """从列表移除选中项（不动磁盘文件），移除前二次确认。
+
+        确认文案特意点明「会丢失匹配与编辑状态」：这些状态只存在内存里，移除后
+        没有撤销路径，用户需要知道代价而不只是「不移除文件」。
+
+        移除的集合里包含正在播放的曲目时必须先停播：否则旧曲继续放、而队列里
+        已经没有它的位置，切歌逻辑会在不存在的行上打转。
+        """
         rows = self._selected_rows()
         if not rows:
             return
@@ -2718,6 +3246,11 @@ class MainWindow(QMainWindow):
             self._append_log("ERROR", f"删除失败：{message}")
 
     def _row_of_tracks(self, tracks: list[Track]) -> list[int]:
+        """把 Track 对象列表换算成 model 行号列表。
+
+        按 ``id()`` 而不是按 ``path`` 匹配：CUE 分轨展开后多条 Track 共享同一个
+        文件路径，按路径换算会把它们全部命中同一行。
+        """
         keys = {id(t) for t in tracks}
         return [i for i, t in enumerate(self.model.tracks()) if id(t) in keys]
 
@@ -2729,6 +3262,14 @@ class MainWindow(QMainWindow):
         dialog.exec()
 
     def _load_playlist(self, paths: list[str], append: bool) -> None:
+        """载入播放列表：跳过已丢失的文件，按需替换或追加到当前列表。
+
+        缺失文件先过滤再判断「是否为空」：列表里 200 首丢了 199 首时仍然应该继续，
+        只要还剩能载入的；全丢才提示，否则用户会以为整个列表都坏了。
+
+        ``append=False`` 且当前列表非空时先确认再停播清空 —— 替换是不可撤销的，
+        且清空列表等于队列没了，不停播会让旧曲继续放。
+        """
         existing = [Path(p) for p in paths if Path(p).exists()]
         missing = len(paths) - len(existing)
         if missing:
@@ -2754,6 +3295,11 @@ class MainWindow(QMainWindow):
         )
 
     def clear_all(self) -> None:
+        """清空当前列表（不删磁盘文件），清空前后都保持播放状态自洽。
+
+        列表被清空意味着队列也没了，必须先停播清状态：留着旧曲播放会让
+        「列表空空但声音还在响」，且切歌时索引越界。
+        """
         if not self.model.tracks():
             return
         if QMessageBox.question(self, "确认", "清空当前列表？（不会删除磁盘文件）") == QMessageBox.Yes:
@@ -2763,6 +3309,14 @@ class MainWindow(QMainWindow):
             self._refresh_stats()
 
     def edit_selected(self) -> None:
+        """编辑标签：单选弹对话框，多选转批量编辑。
+
+        多选时直接转 ``batch_edit_selected`` 而不是把首首串成连环弹窗 —— 选 50 首
+        要点 50 次确认，是典型的「功能有但没法用」。
+
+        ``changed_fields`` 用白名单枚举而不是遍历所有键：``Tags`` 里混着位深、
+        时长这类只读派生字段，全量比对会把它们记成「用户改动」，写盘时白写一遍。
+        """
         tracks = self._selected_tracks()
         if not tracks:
             return
@@ -2798,6 +3352,12 @@ class MainWindow(QMainWindow):
             self._undo_stack.pop(0)
 
     def undo_last_tag_edit(self) -> None:
+        """撤销上一次标签编辑（内存级，最多 30 步）。
+
+        撤销后调 ``Processor._rebuild_changed_fields`` 复用管道里的差异计算，
+        不在这里手写一套：两处各写一份规则必然漂移，会出现「撤销后仍然显示
+        已修改」或「撤销后漏写了本该保留的变更」。
+        """
         if not self._undo_stack:
             QMessageBox.information(self, "没有可撤销的操作", "当前没有可撤销的标签编辑。")
             return
@@ -2865,6 +3425,12 @@ class MainWindow(QMainWindow):
         return changed_count
 
     def show_candidates(self) -> None:
+        """为选中的第一首曲目检索候选匹配，结果弹选择框。
+
+        worker 必须存进 ``self._match_workers``：PySide6 的 QObject 一旦没有 Python
+        侧引用就会被回收，信号随之失效，表现是「点了检索一直没有反应」。
+        ``finished`` 里再把它摘掉，避免列表无限增长。
+        """
         tracks = self._selected_tracks()
         if not tracks:
             return
@@ -2882,6 +3448,11 @@ class MainWindow(QMainWindow):
         worker.start()
 
     def _on_candidates(self, track: Track, result) -> None:
+        """候选检索完成：用户选定后按覆盖策略合并进 working 标签。
+
+        ``merge`` 传 ``settings.conflict()`` 而不是硬编码覆盖：用户在设置里选了
+        「只填空」，手动选定候选也必须遵守，否则「只填空」形同虚设。
+        """
         if not result.candidates:
             QMessageBox.information(self, "无结果", "未找到候选，请检查歌名/歌手或网络连接。")
             return
@@ -2923,6 +3494,11 @@ class MainWindow(QMainWindow):
             worker.start()
 
     def _on_confirm(self, track: Track, result) -> None:
+        """一键确认：直接采纳最高分候选。
+
+        取 ``candidates[0]`` 是安全的 —— core 层返回时已按分数降序排好，
+        这里再排一次只会引入两处排序口径不一致的风险。
+        """
         if not result.candidates:
             track.note("无可采纳的候选，请手动编辑标签")
             self.model.refresh_row(track)
@@ -2940,6 +3516,7 @@ class MainWindow(QMainWindow):
         self._append_log("INFO", f"{track.path.name} 已确认采纳：{chosen.label}")
 
     def open_folder(self) -> None:
+        """在资源管理器中打开选中曲目所在目录（仅 Windows 有效）。"""
         tracks = self._selected_tracks()
         if not tracks:
             return
@@ -2951,6 +3528,7 @@ class MainWindow(QMainWindow):
             self._append_log("ERROR", f"打开目录失败：{exc}")
 
     def copy_path(self) -> None:
+        """复制首个选中曲目的完整路径到剪贴板。"""
         tracks = self._selected_tracks()
         if not tracks:
             return
@@ -2962,6 +3540,11 @@ class MainWindow(QMainWindow):
         )
 
     def revert_selected(self) -> None:
+        """撤销本地修改：把 working 还原成 original，清空匹配痕迹。
+
+        ``confidence`` / ``source`` / ``notes`` 一并清掉：只还原标签而留着「已匹配
+        99%」的标记，界面会显示一个已经不存在了的匹配结论。
+        """
         for track in self._selected_tracks():
             track.reset_working()
             track.status = TrackStatus.PENDING
@@ -2972,6 +3555,11 @@ class MainWindow(QMainWindow):
         self._refresh_stats()
 
     def _header_menu(self, pos) -> None:
+        """表头右键菜单：逐列勾选显隐。
+
+        菜单每次重建、不缓存：列名走 i18n，缓存下来的 action 文本在切换语言后
+        仍然是旧语言，菜单里会出现中英混排。
+        """
         from PySide6.QtWidgets import QMenu
 
         menu = QMenu(self)
@@ -2985,6 +3573,12 @@ class MainWindow(QMainWindow):
         menu.exec(self.table.horizontalHeader().mapToGlobal(pos))
 
     def _show_context_menu(self, pos) -> None:
+        """列表右键菜单：播放入口 + 编辑 + 鉴定清理 + 文件操作，按危险度分组。
+
+        右键的行若不在当前选中集合里，先清掉旧多选并选中它 —— 否则「移入隔离区」
+        「删除歌曲」拿到的 ``_selected_tracks()`` 是上一次选中的行，与用户右键点的
+        那一行对不上，表现出来就是「点了没反应」，而实际动的是别的文件。
+        """
         index = self.table.indexAt(pos)
         if not index.isValid():
             return
@@ -3037,10 +3631,20 @@ class MainWindow(QMainWindow):
         menu.exec(self.table.viewport().mapToGlobal(pos))
 
     def _on_selection_changed(self, *_) -> None:
+        """选择变化：把第一首推给详情面板。
+
+        只取第一首是刻意的 —— 详情面板展示的是单曲信息，多选时逐首轮播反而
+        看不清；批量操作的结果请看列表本身。
+        """
         tracks = self._selected_tracks()
         self.inspector.set_track(tracks[0] if tracks else None)
 
     def _select_verdict_filter(self, key: str) -> None:
+        """切换判定筛选胶囊（全部 / 真无损 / 假无损 / 可疑并集 / 无法判定）。
+
+        ``setChecked`` 前后夹 ``blockSignals``：胶囊是 checkable 的，程序化设置
+        同样会发 ``clicked``，不屏蔽就会形成「设置 → 回调 → 再设置」的递归。
+        """
         chip = self.verdict_chips.get(key)
         if chip is None:
             return
@@ -3177,6 +3781,11 @@ class MainWindow(QMainWindow):
         )
 
     def _run_selected(self) -> None:
+        """只处理当前选中的曲目（右键菜单里的局部批处理）。
+
+        ``do_rename=False`` 是刻意的：重命名的一致性是按专辑整体成立的，
+        局部处理几首会让同一张专辑出现两种命名风格，所以局部处理不改文件名。
+        """
         tracks = self._selected_tracks()
         if not tracks:
             return
@@ -3209,6 +3818,17 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------ 真假无损鉴定
 
     def run_authenticity(self) -> None:
+        """真假无损鉴定：解码波形看频谱能量分布，判断是否被有损转码冒充无损。
+
+        先查 ffmpeg 再动手：鉴定必须解码，缺组件时静默降级成「按标签猜」等于
+        给出错误结论，宁可拦住并告诉用户怎么装。
+
+        无选中项时退回「全部无损文件」而不是全表 —— 有损格式本来就没有「真假」
+        可言，把 MP3 也塞进去只会拖慢速度并污染统计。
+
+        按路径去重：CUE 分轨展开后同一整轨文件对应十几行，不去重会对同一个文件
+        重复解码十几遍。
+        """
         from ..core.authenticity import ffmpeg_available
 
         if not ffmpeg_available():
@@ -3258,6 +3878,14 @@ class MainWindow(QMainWindow):
 
     def _on_auth_track(self, track: Track, result) -> None:
         # 同一整轨文件的多个分轨条目共享鉴定结果（按 path 同步）
+        """单首鉴定完成：把结论同步给同路径的所有分轨行。
+
+        同一整轨文件的多个分轨条目共享同一个音频流，鉴定结论必然相同，只更新
+        被鉴定的那一行会让其余行永远停在「无法判定」。
+
+        每判完一首就刷统计卡，让「假无损」数字随扫描实时上涨 —— 只在结束时
+        刷一次会让长扫描全程没有反馈。
+        """
         key = str(track.path).lower()
         for t in self.model.tracks():
             if str(t.path).lower() == key:
@@ -3277,6 +3905,7 @@ class MainWindow(QMainWindow):
             )
 
     def _on_auth_progress(self, index: int, total: int) -> None:
+        """鉴定进度（按曲目数计）。"""
         self.progress.setMaximum(max(1, total))
         self.progress.setValue(index)
         self.status_hint.setText(
@@ -3284,6 +3913,14 @@ class MainWindow(QMainWindow):
         )
 
     def _on_auth_finished(self, true_count: int, suspect: int, unknown: int) -> None:
+        """鉴定全部结束：复位 UI、统一刷新、按是否中途停止给不同文案。
+
+        ``_auth_stopped`` 分支必须区分：「已停止」与「已完成」都说成「鉴定完成」
+        会让用户以为整库都扫过了，实际只扫了一半。
+
+        有可疑项时自动勾「只看问题」是顺手帮用户把问题项筛出来，日志里写明
+        去哪看，避免筛完了却不知道列表为什么变短。
+        """
         self._set_running(False)
         self.brand_bar.set_status("就绪", theme.FG_DIM)
         self.model.refresh_all()
@@ -3311,6 +3948,300 @@ class MainWindow(QMainWindow):
         self.status_hint.setText(msg)
 
     # ------------------------------------------------------------ 清理假无损
+
+    # ------------------------------------------------------------ 一键去重
+
+    def run_dedup(self) -> None:
+        """一键去重：扫描 → 审查对话框 → 可还原地清理。
+
+        前置检查的三件事都是"做了会出事"的：曲库为空会扫出 0 组让用户以为功能
+        坏了；别的 worker 在跑时清理会把正在读的文件移走（R11）；ffmpeg 缺失时
+        必须**先说出来**再降级，不能静默只按标签判（AC-12）。
+        """
+        from ..core.dedup import DedupOptions
+
+        tracks = self.model.tracks()
+        if not tracks:
+            QMessageBox.information(
+                self, i18n.tr("dedup_no_tracks_title"), i18n.tr("dedup_no_tracks")
+            )
+            return
+        running = [
+            name for name, worker in (
+                ("一键全自动", self.worker),
+                ("真假鉴定", self.auth_worker),
+                ("文件夹封面", self.cover_worker),
+                ("分轨导出", self.split_worker),
+                ("扫描", self.scan_worker),
+            )
+            if worker is not None and worker.isRunning()
+        ]
+        if running:
+            QMessageBox.information(
+                self,
+                i18n.tr("dedup_busy_title"),
+                i18n.tr_format("dedup_busy", tasks="、".join(running)),
+            )
+            return
+        options = DedupOptions.from_settings(self.settings)
+        if options.ffmpeg is None:
+            # AC-12：必须显式告知降级，并给用户"继续（仅标签/文件名）"的选择
+            reply = QMessageBox.warning(
+                self,
+                i18n.tr("dedup_need_ffmpeg"),
+                i18n.tr("dedup_need_ffmpeg")
+                + "\n\n"
+                + i18n.tr("dedup_fallback_meta_only"),
+                QMessageBox.Ok | QMessageBox.Cancel,
+                QMessageBox.Ok,
+            )
+            if reply != QMessageBox.Ok:
+                return
+
+        self._dedup_stopped = False
+        self.dedup_worker = DedupScanWorker(tracks, options, self)
+        self.dedup_worker.phaseChanged.connect(self._on_dedup_phase)
+        self.dedup_worker.progressChanged.connect(self._on_dedup_progress)
+        self.dedup_worker.finishedAll.connect(self._on_dedup_finished)
+        self.dedup_worker.failed.connect(
+            lambda message: self._append_log(
+                "ERROR", i18n.tr_format("dedup_failed", message=message)
+            )
+        )
+        self._append_log(
+            "INFO",
+            i18n.tr_format(
+                "dedup_scan_started",
+                count=len(tracks),
+                degraded=(
+                    i18n.tr("dedup_scan_started_degraded")
+                    if options.ffmpeg is None
+                    else ""
+                ),
+            ),
+        )
+        self.btn_dedup.setEnabled(False)
+        self.btn_stop.setEnabled(True)
+        self.progress.setVisible(True)
+        self.progress.setMaximum(max(1, len(tracks)))
+        self.progress.setValue(0)
+        self.brand_bar.set_status(i18n.tr("dedup"), theme.CYAN)
+        self.status_hint.setText(i18n.tr("dedup_phase_build"))
+        self.dedup_worker.start()
+
+    def _on_dedup_phase(self, text: str) -> None:
+        """去重扫描阶段文案（建指纹 / 分组 / 收尾）。"""
+        self.status_hint.setText(text)
+
+    def _on_dedup_progress(self, done: int, total: int) -> None:
+        """去重扫描进度，用 ``min`` 夹一次防止越界。
+
+        ``done`` 由工作线程自增，与 UI 侧读到的 ``total`` 可能差一拍，
+        直接 ``setValue`` 超出 range 在部分样式下会让进度条画到框外。
+        """
+        self.progress.setMaximum(max(1, total))
+        self.progress.setValue(min(done, max(1, total)))
+
+    def _on_dedup_finished(self, result: object) -> None:
+        """扫描结束：复位 UI，然后（若还有结果）打开审查对话框。"""
+        from .dedup import DedupDialog
+
+        self.btn_dedup.setEnabled(True)
+        self.btn_stop.setEnabled(False)
+        self.progress.setVisible(False)
+        self.brand_bar.set_status("就绪", theme.FG_DIM)
+        self._dedup_stopped = False
+
+        groups = list(getattr(result, "groups", []) or [])
+        elapsed = float(getattr(result, "elapsed", 0.0) or 0.0)
+        self._append_log(
+            "INFO",
+            i18n.tr_format(
+                "dedup_scan_done",
+                count=len(groups),
+                scanned=int(getattr(result, "scanned", 0) or 0),
+                elapsed=f"{elapsed:.1f} s",
+            ),
+        )
+        if getattr(result, "cancelled", False):
+            self._append_log("WARNING", i18n.tr("dedup_cancelled"))
+        if not groups:
+            self.status_hint.setText(
+                i18n.tr_format("dedup_zero_groups", name=i18n.tr("dedup"))
+            )
+            # 取消后 0 组不能说「没有重复」—— 那是"还没扫完"，两种结论必须分开
+            message = (
+                i18n.tr("dedup_cancelled")
+                if getattr(result, "cancelled", False)
+                else i18n.tr("dedup_none_found")
+            )
+            QMessageBox.information(self, i18n.tr("dedup"), message)
+            return
+
+        dialog = DedupDialog(result, self.settings, self)
+        if dialog.exec() != DedupDialog.Accepted:
+            return
+        self._apply_dedup_cleanup(dialog)
+
+    def _apply_dedup_cleanup(self, dialog: object) -> None:
+        """按对话框选择的处理方式清理，并写 CSV 清单。
+
+        三条路径都复用 ``core.quarantine`` 的既有实现 —— 这里**不写**任何
+        ``os.remove``：回收站不可用时必须回退隔离区（宁可多占磁盘，也不能让
+        用户的文件凭空消失）。
+        """
+        from ..core.dedup import export_groups_csv
+        from ..core.paths import log_dir
+        from ..core.quarantine import (
+            QuarantineStore,
+            delete_permanently,
+            human_size,
+            send_to_recycle_bin,
+        )
+        import time as _time
+
+        from .cleanup import MODE_DELETE, MODE_QUARANTINE
+
+        groups = list(getattr(dialog, "groups", []) or [])
+        mode = str(getattr(dialog, "mode", "recycle"))
+        paths = list(getattr(dialog, "pending_paths", lambda: [])())
+
+        # 纵深防御：对话框的 _on_accept 已经校验过一次，但这里再校一次。
+        # 理由是「每组至少留一个」是删除用户的母带级操作的最后一道闸 ——
+        # 一旦这条校验只存在于 UI 层，任何脚本化调用或被替换的 dialog 对象
+        # 都能绕过它。validate_selection 是纯 core 函数，重复调用没有副作用。
+        from ..core.dedup import validate_selection
+
+        guard_errors = validate_selection(groups)
+        if guard_errors:
+            QMessageBox.warning(
+                self,
+                i18n.tr("dedup"),
+                "\n".join(guard_errors) or i18n.tr("dedup_must_keep_one"),
+            )
+            self._append_log("ERROR", "去重清理被拦下：" + "；".join(guard_errors))
+            return
+
+        # 正在播放的文件先停播：PortAudio 握着句柄时移动/删除必然失败
+        playing = self._playing_path()
+        if playing and any(str(p).lower() == playing for p in paths):
+            self._force_stop_player()
+            self._append_log("INFO", i18n.tr("dedup_stop_playing"))
+
+        freed = sum(p.stat().st_size for p in paths if p.exists())
+        removed: list[Track] = []
+        failed: list[tuple[Path, str]] = []
+        if not paths:
+            return
+
+        if mode == MODE_DELETE:
+            done, failed = delete_permanently(paths)
+            self._append_log(
+                "WARNING",
+                i18n.tr_format("dedup_deleted_count", count=done)
+                + (f"，{len(failed)} 个失败" if failed else ""),
+            )
+            removed = [t for t in self.model.tracks() if not t.path.exists()]
+        elif mode == MODE_QUARANTINE:
+            store = QuarantineStore()
+            created, failed = store.move_in(
+                [
+                    (path, "重复文件", "一键去重 · 见导出清单")
+                    for path in paths
+                ]
+            )
+            removed = [t for t in self.model.tracks() if not t.path.exists()]
+            self._append_log(
+                "WARNING",
+                i18n.tr_format("dedup_quarantined", count=len(created), path=store.root),
+            )
+        else:
+            count, error = send_to_recycle_bin(paths)
+            if count == 0:
+                # 回收站不可用（非 Windows / 被策略禁用）→ 回退隔离区，绝不静默失败
+                self._append_log(
+                    "WARNING", i18n.tr_format("dedup_recycle_unavailable", error=error)
+                )
+                store = QuarantineStore()
+                created, failed = store.move_in(
+                    [(path, "重复文件", "一键去重 · 回收站不可用，已改隔离") for path in paths]
+                )
+                removed = [t for t in self.model.tracks() if not t.path.exists()]
+                self._append_log(
+                    "WARNING", i18n.tr_format("dedup_quarantined_fallback", count=len(created))
+                )
+            else:
+                removed = [t for t in self.model.tracks() if not t.path.exists()]
+                self._append_log(
+                    "WARNING", i18n.tr_format("dedup_recycled", count=count)
+                )
+
+        for path, reason in failed:
+            self._append_log(
+                "ERROR",
+                i18n.tr_format("清理失败 {name}：{message}", name=path.name, message=reason),
+            )
+
+        # 清单落盘：即使清理全部失败也要写，用户才知道"我判定过哪些"
+        csv_path = None
+        try:
+            csv_path = export_groups_csv(
+                groups, Path(log_dir()) / f"dedup-{_time.strftime('%Y%m%d-%H%M%S')}.csv"
+            )
+        except OSError as exc:
+            self._append_log(
+                "ERROR", i18n.tr_format("dedup_export_failed", message=str(exc))
+            )
+
+        if removed:
+            self.model.remove_tracks(removed)
+            self._refresh_stats()
+
+        ok = sum(1 for path in paths if not path.exists())
+        summary = i18n.tr_format(
+            "dedup_result_summary",
+            ok=ok,
+            failed=len(failed),
+            size=human_size(freed),
+        )
+        self._append_log("INFO", summary)
+        self.status_hint.setText(summary)
+        if csv_path is not None:
+            self._append_log(
+                "INFO", i18n.tr_format("dedup_summary_saved", path=csv_path)
+            )
+        box = QMessageBox(self)
+        box.setWindowTitle(i18n.tr("dedup"))
+        box.setText(summary)
+        if csv_path is not None:
+            box.setInformativeText(i18n.tr_format("dedup_summary_label", path=csv_path))
+        open_button = box.addButton(i18n.tr("dedup_open_quarantine"), QMessageBox.ActionRole)
+        export_button = box.addButton(i18n.tr("dedup_export"), QMessageBox.ActionRole)
+        box.addButton(i18n.tr("msg_ok"), QMessageBox.AcceptRole)
+        box.exec()
+        if box.clickedButton() is open_button:
+            self.open_quarantine()
+        elif box.clickedButton() is export_button and csv_path is not None:
+            # 报表路径可能含用户自定义的艺术家/专辑名，走参数列表调用，
+            # 不要拼进 os.system 的命令行字符串（见 paths.reveal_in_explorer）
+            from .core import paths as _paths
+
+            if not _paths.reveal_in_explorer(csv_path):
+                self._append_log(
+                    "ERROR", i18n.tr_format("dedup_open_list_failed", message=str(csv_path))
+                )
+
+    def _playing_path(self) -> str:
+        """当前正在播放的文件路径（小写）；未播放返回空串。
+
+        清理前必须问一次：PortAudio 握着文件句柄时移动/删除会失败，而"删除失败"
+        这种提示对用户毫无意义 —— 正确做法是先停播（与「删除选中」同一策略）。
+        """
+        try:
+            snapshot = self.player_bridge.last_snapshot() or {}
+            return str((snapshot.get("track") or {}).get("path") or "").lower()
+        except Exception:  # noqa: BLE001 - 播放桥不可用时视为未播放
+            return ""
 
     def run_cleanup(self) -> None:
         """一键清理：把判定为假无损/可疑的文件移出曲库。"""
@@ -3416,6 +4347,7 @@ class MainWindow(QMainWindow):
         )
 
     def open_quarantine(self) -> None:
+        """打开隔离区管理（查看判定依据、还原、彻底清除）。"""
         from .cleanup import QuarantineDialog
 
         dialog = QuarantineDialog(parent=self)
@@ -3424,6 +4356,7 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------ 频谱 / 关于
 
     def show_spectrum(self) -> None:
+        """查看选中曲目的频谱图（用于肉眼判断是否有高频截断）。"""
         tracks = self._selected_tracks()
         if not tracks:
             QMessageBox.information(self, "未选中", "请先选中一行，再查看频谱。")
@@ -3433,23 +4366,35 @@ class MainWindow(QMainWindow):
         open_spectrum(tracks[0], self)
 
     def show_about(self) -> None:
+        """关于对话框（版本、依赖、环境诊断信息）。"""
         from .about import AboutDialog
 
         AboutDialog(self).exec()
 
     def open_health(self) -> None:
+        """曲库体检对话框（缺失封面、标签不全、可疑文件等汇总）。"""
         if not self.model.tracks():
             QMessageBox.information(self, "没有曲目", "请先添加音频文件或文件夹。")
             return
         HealthDialog(self.model.tracks(), self).exec()
 
     def _show_settings_tab(self, index: int) -> None:
+        """切到右侧参数面板的指定页签（供命令面板调用）。
+
+        ``index`` 要夹紧：命令面板里是按下标硬编码的，参数页签增减后旧下标
+        可能越界，``setCurrentIndex`` 传越界值会让页签变成空白。
+        """
         self.right_tabs.setVisible(True)
         self.right_tabs.setCurrentWidget(self.settings_panel)
         self.settings_panel.tabs.setCurrentIndex(max(0, min(index, self.settings_panel.tabs.count() - 1)))
         self.btn_toggle_panel.setChecked(True)
 
     def _apply_font_command(self, ui_id: str) -> None:
+        """应用界面字体（命令面板入口）。
+
+        ``findData`` 找不到就静默不动：字体 id 可能因为随包字体被裁掉而下线，
+        旧配置或旧命令里带着这种 id 时，硬设会抛异常并中断整个命令。
+        """
         panel = self.settings_panel
         index = panel.ui_font_combo.findData(ui_id)
         if index >= 0:
@@ -3457,6 +4402,7 @@ class MainWindow(QMainWindow):
             panel.save()
 
     def _apply_scale_command(self, scale: float) -> None:
+        """应用字号缩放（命令面板入口），同样找不到就静默不动。"""
         panel = self.settings_panel
         index = panel.font_scale_combo.findData(scale)
         if index >= 0:
@@ -3464,6 +4410,15 @@ class MainWindow(QMainWindow):
             panel.save()
 
     def _toggle_setting_widget(self, attr: str) -> None:
+        """按属性名切换某个开关控件（命令面板里的各种「（开关）」命令）。
+
+        先找参数面板上的、再找主窗口上的：递归扫描、清理包含疑似等开关在参数面板里，
+        「只看无损」「只看问题」在主窗口筛选行里，两类位置不同但命令面板要把它们
+        放在一起，靠这个属性名查找统一入口。
+
+        参数面板上的切换后立刻 ``save``：面板的控制项是「改了要保存」的语义，
+        命令面板里点一下等于当场生效，不留未保存状态。
+        """
         panel_widget = getattr(self.settings_panel, attr, None)
         if panel_widget is not None:
             panel_widget.setChecked(not panel_widget.isChecked())
@@ -3474,9 +4429,22 @@ class MainWindow(QMainWindow):
             window_widget.setChecked(not window_widget.isChecked())
 
     def show_command_palette(self) -> None:
+        """命令面板（Ctrl+K）：把所有功能按分组铺成可搜索的一列。
+
+        命令表每次重建、不缓存：主题、字体、语言这些条目是动态的（读写当前配置
+        与 i18n），缓存一张静态表会在切换语言后显示错的分组名。
+
+        快捷键只是显示用的提示，实际按键由 ``_init_shortcuts`` 注册 —— 两处刻意
+        分开，命令面板不该因为某个快捷键被系统占用就跟着失效。
+        """
         commands: list[tuple[str, str, str, object]] = []
 
         def add(group: str, name: str, shortcut: str, callback) -> None:
+            """把一条命令追加进面板（分组、名称、快捷键提示、回调）。
+
+            嵌套定义是为了让 60 多条 ``add(...)`` 语句不必重复写
+            ``commands.append((...))``，读起来接近一张表。
+            """
             commands.append((group, name, shortcut, callback))
 
         add("操作", "添加文件", "", self.add_files)
@@ -3486,6 +4454,7 @@ class MainWindow(QMainWindow):
         add("操作", "保存全部变更", "", self.confirm_save_all)
         add("操作", "真假无损鉴定", "", self.run_authenticity)
         add("操作", "清理假无损", "Ctrl+Shift+D", self.run_cleanup)
+        add("操作", "一键去重", "Ctrl+Shift+U", self.run_dedup)
         add("操作", "曲库体检", "", self.open_health)
         add("操作", "分轨导出（CUE / SACD ISO）", "", self.run_split_cue)
         add("操作", "编辑标签", "Ctrl+E", self.edit_selected)
@@ -3543,6 +4512,7 @@ class MainWindow(QMainWindow):
             dialog.selected_command()
 
     def _open_log_dir(self) -> None:
+        """在资源管理器中打开日志目录。"""
         import os as _os
 
         try:
@@ -3553,6 +4523,21 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------ 语言
 
     def apply_language(self, code: str) -> None:
+        """切换界面语言：先刷静态文案，再单刷动态文案与判定胶囊。
+
+        顺序有讲究。``localize_tree`` 负责所有通过 ``setText`` 一次性写死的静态
+        文案（标签、页签、下拉项）；``_i18n_buttons`` / ``_i18n_labels`` /
+        ``_i18n_stat_keys`` 是构造时登记过的、文本会随数据变化的控件，必须按 key
+        重新翻译，扫树扫不到它们的正确值。
+
+        判定胶囊只更新文字、不动数量与当前选择：它们是筛选状态，切语言不该
+        顺带把用户刚选中的筛选条件重置掉。
+
+        播放区的状态、模式、计数器、偏移不是控件属性而是运行时拼出来的字符串，
+        ``localize_tree`` 覆盖不到，所以要单独走 ``_apply_playback_i18n``。
+
+        ``settings.save()`` 失败吞掉：语言已经切了，落盘失败不该让界面卡在半途。
+        """
         if code not in i18n.locale_names():
             return
         i18n.set_locale(code)
@@ -3564,6 +4549,8 @@ class MainWindow(QMainWindow):
             i18n.localize_tree(widget)
         for btn, key in self._i18n_buttons.items():
             btn.setText(i18n.tr(key))
+        for label, key in self._i18n_labels.items():
+            label.setText(i18n.tr(key))
         for key, title_key in self._i18n_stat_keys.items():
             self._stat_cards[key].title_label.setText(i18n.tr(title_key))
 
@@ -3606,6 +4593,18 @@ class MainWindow(QMainWindow):
         )
 
     def apply_theme(self, name: str, *, persist: bool = True, quiet: bool = False) -> None:
+        """切换主题：QSS + 自绘常量 + 原生标题栏三处一起改。
+
+        三处都要动，因为它们的取色来源不同：QSS 管标准控件，``theme`` 模块常量
+        管 ``paintEvent`` 自绘的部分（播放条、信号面板、迷你条、品牌条），
+        ``apply_titlebar`` 管 Windows 原生标题栏 —— 只改 QSS 会出现「面板变亮了
+        但标题栏还是黑的」。
+
+        ``persist=False`` 供字体即时预览复用：预览只改当前会话，用户点「保存参数」
+        才写盘，否则每调一次字号就会在配置里留一次记录。
+
+        ``quiet=True`` 时不写日志，避免预览路径把日志刷满。
+        """
         if name not in theme.THEMES:
             return
 
@@ -3653,6 +4652,11 @@ class MainWindow(QMainWindow):
             self._append_log("INFO", i18n.tr_format("主题已切换：{name}", name=i18n.tr_theme(name)))
 
     def _update_verdict_chips(self) -> None:
+        """刷新判定胶囊的文字与数量角标。
+
+        有数量才拼后缀：五个胶囊全挂「 0」会让筛选行看起来很吵，而 0 本身
+        也不提供信息。
+        """
         for label_key, key in self._verdict_filter_items:
             text = i18n.tr(label_key)
             count = self._verdict_counts.get(key, 0)
@@ -3661,11 +4665,17 @@ class MainWindow(QMainWindow):
             self.verdict_chips[key].setText(text)
 
     def _on_spec_filter(self) -> None:
+        """规格下拉切换：把 ``currentData`` 的区段键交给代理模型。
+
+        取 ``currentData()`` 而不是 ``currentText()``：显示文本是给人看的
+        （``44.1 kHz``），筛选要靠稳定的区段键（``sr44100``），文本会随语言变。
+        """
         self.proxy.set_spec_filter(str(self.spec_combo.currentData()))
 
     # ------------------------------------------------------------ 封面导出
 
     def export_covers(self) -> None:
+        """把列表里的内嵌封面批量导出成图片文件到指定目录。"""
         from ..core.cover import export_covers
 
         tracks = [t for t in self.model.tracks()
@@ -3719,6 +4729,7 @@ class MainWindow(QMainWindow):
         self.cover_worker.start()
 
     def _on_folder_covers_finished(self) -> None:
+        """文件夹封面任务结束：复位按钮并刷新列表与统计。"""
         self._set_running(False)
         self.brand_bar.set_status("就绪", theme.FG_DIM)
         self.model.refresh_all()
@@ -3774,6 +4785,7 @@ class MainWindow(QMainWindow):
         self.split_worker.start()
 
     def _on_split_progress(self, index: int, total: int) -> None:
+        """分轨导出进度（按输出的分轨文件数计）。"""
         self.progress.setMaximum(max(1, total))
         self.progress.setValue(index)
         self.status_hint.setText(
@@ -3781,9 +4793,15 @@ class MainWindow(QMainWindow):
         )
 
     def _on_split_summary(self, summary) -> None:
+        """分轨导出汇总文案（成功/跳过/失败计数）。"""
         self.status_hint.setText(i18n.tr_text(summary.text()))
 
     def _on_split_finished(self) -> None:
+        """分轨导出结束。
+
+        ``_split_stopped`` 标记在启动前置为 False、这里读完又置回 False：
+        不置回的话，「上一次手动停止」的标记会污染下一次正常结束的文案。
+        """
         if self._split_stopped:
             self._append_log("WARNING", "分轨导出已停止")
             self._split_stopped = False
@@ -3793,6 +4811,7 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------ 重命名 / 报表
 
     def rename_preview(self) -> None:
+        """按当前模板对全表曲目生成重命名计划并预览（不动文件）。"""
         tracks = [t for t in self.model.tracks() if t.status is not TrackStatus.UNSUPPORTED]
         if not tracks:
             QMessageBox.information(self, "没有曲目", "请先添加音频文件。")
@@ -3865,6 +4884,11 @@ class MainWindow(QMainWindow):
         QMessageBox.information(self, "完成", f"成功 {success} 项，失败 {failed} 项。")
 
     def export_report(self) -> None:
+        """把当前列表导出成 CSV 处理报表。
+
+        文件名给一个基于时间的默认值并落在上次使用的目录：用户多半是「先看
+        一眼再决定放哪」，直接给空路径会每次都要手动导航。
+        """
         tracks = self.model.tracks()
         if not tracks:
             QMessageBox.information(self, "没有数据", "列表为空，无可导出内容。")
@@ -3885,6 +4909,11 @@ class MainWindow(QMainWindow):
 
     def _on_settings_changed(self) -> None:
         # 参数修改只标记「未保存」，不再自动落盘；用户点「保存参数」才生效
+        """参数被修改：只标记「未保存」，不落盘也不立即生效。
+
+        这是「保存才生效」这条约定的执行点。自动落盘会让用户失去「改坏了能
+        改回来」的机会，也违背参数面板上那个显式保存按钮的存在意义。
+        """
         self.status_hint.setText(
             i18n.tr_text("参数已修改，点击右侧「保存参数」才会生效")
         )
@@ -3959,6 +4988,13 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------ 日志与状态
 
     def _append_log(self, level: str, message: str) -> None:
+        """向运行日志追加一条带时间戳与级别颜色的记录。
+
+        正文必须转义（``_escape``）：日志以 HTML 渲染，歌名里一个 ``<`` 就能
+        把后半行吞掉、或者把整段变斜体，用户看到的日志与实际内容不符。
+
+        追加后滚到底部：日志是「流」的语义，停在历史位置会让人以为任务卡住了。
+        """
         color = LEVEL_COLORS.get(level.upper(), theme.FG_DIM)
         stamp = datetime.now().strftime("%H:%M:%S")
         text = i18n.tr_text(str(message))
@@ -3970,6 +5006,14 @@ class MainWindow(QMainWindow):
         bar.setValue(bar.maximum())
 
     def _refresh_stats(self) -> None:
+        """重算统计卡数字、判定胶囊计数、空状态与状态栏汇总。
+
+        判定计数里 ``suspect_any`` 是**并集**：假无损也要计入「假无损 + 可疑」
+        这一格，因为它确实是可疑项。少加这一次会让筛出来的行数比角标上写的多。
+
+        ``empty_state.setVisible(not tracks)`` 放在这里而不是入库处：统计是
+        所有变更路径的公共汇合点，放这里才能覆盖导入、移除、清空、去重清理。
+        """
         tracks = self.model.tracks()
         stats = report_mod.summarize(tracks)
         lossless = sum(1 for t in tracks if t.info.lossless)
@@ -4029,6 +5073,14 @@ class MainWindow(QMainWindow):
             self.status_hint.setText(hint)
 
     def _on_stat_clicked(self, key: str) -> None:
+        """点统计卡直接跳筛选：总数=清条件，无损=切复选框，可疑=切胶囊。
+
+        「总数」要把三种条件一起清掉（搜索词 + 两个复选框）：只清计数不清条件，
+        点完卡片列表还是筛过的样子，用户会以为这个卡片坏了。
+
+        ``review`` / ``failed`` 只在未勾选时打开「只看问题」，已勾选则保持 ——
+        这两类都属于「有问题」，再点一次本该保持筛选而不是关掉。
+        """
         if key == "total":
             self.search_edit.clear()
             self.lossless_check.setChecked(False)
@@ -4042,6 +5094,11 @@ class MainWindow(QMainWindow):
                 self.problems_check.setChecked(True)
 
     def _log_dir_hint(self) -> str:
+        """日志目录的展示用路径；目录不可写时返回占位文字。
+
+        不抛异常：这个值只用于界面提示与「打开日志目录」按钮，取不到时应当
+        让按钮照常显示、点了给出错误日志，而不是让整个关于页崩掉。
+        """
         try:
             from ..core.paths import log_dir
 
@@ -4050,6 +5107,22 @@ class MainWindow(QMainWindow):
             return "(不可写)"
 
     def closeEvent(self, event) -> None:  # noqa: N802
+        """关闭窗口：先处理在跑的任务与未保存参数，再按设置决定收托盘还是真退出。
+
+        顺序是刻意的：任务确认 → 等线程收尾 → 未保存参数 → 托盘分流。
+        把参数确认放在线程收尾之后，是因为线程收尾期间可能仍在改 settings，
+        先问再等会让用户的选择被覆盖。
+
+        批处理退出时 ``wait(3000)`` 有上限：写盘可能卡在杀毒软件上，
+        无限等会让窗口再也关不掉；超时后直接退出，已写入的文件不回滚（弹窗里
+        已明确告知）。
+
+        未保存参数**绝不静默自动保存** —— 否则「保存才生效」就是一句空话，
+        关窗口一样能改配置。
+
+        默认动作是收托盘而不是退出（音乐不停），只有用户显式选了「直接退出」
+        才走 ``_finish_quit`` 的完整清理。
+        """
         if self.worker is not None and self.worker.isRunning():
             reply = QMessageBox.question(
                 self,
@@ -4148,4 +5221,10 @@ class MainWindow(QMainWindow):
 
 
 def _escape(text: str) -> str:
+    """把文本转义成可安全嵌入 Qt 富文本（HTML）的形式。
+
+    日志与状态栏都用 HTML 渲染，歌名或路径里天然带着 ``&``、``<``、``>``
+    （例如 ``AC/DC & Friends <Live>``），不转义会被当成标签解析，轻则丢字，
+    重则整行样式错乱。
+    """
     return (text or "").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")

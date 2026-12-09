@@ -47,18 +47,35 @@ class HealthReport:
     total_bytes: int = 0
 
     def count(self, category: str) -> int:
+        """按类目统计问题条数（同一曲目可以同时命中多个类目）。
+
+        类目是字符串而不是枚举：这些值是给人看的报表栏目标题，直接复用中文标题
+        省掉一层映射，也不必为每个新检查项改枚举定义。
+        """
         return sum(1 for issue in self.issues if issue.category == category)
 
     @property
     def fake_count(self) -> int:
+        """「假无损」总数 = 明确假无损 + 低规格假无损。
+
+        低规格单独归一类是为了让用户能区分「被有损转码」「被人为降位深/降采样」
+        两种不同的骗法，但顶层的「假无损」计数必须把两者合并，否则报表上的
+        总数会小于「假无损 + 低规格」之和，用户会怀疑统计错了。
+        """
         return self.count("假无损") + self.count("低规格（假无损）")
 
     @property
     def low_spec_count(self) -> int:
+        """低规格假无损的数量（采样率/位深低于标称值，但频谱未见有损转码痕迹）。"""
         return self.count("低规格（假无损）")
 
     @property
     def unanalysed_count(self) -> int:
+        """尚未鉴定与无法判定的合计。
+
+        两者在行动建议上是同一件事（都需要再跑一遍鉴定），所以合并成一个数字；
+        分开展示只会让用户多问一句「这两个有什么差别」。
+        """
         return self.count("尚未鉴定") + self.count("无法判定")
 
     @property
@@ -68,6 +85,7 @@ class HealthReport:
 
     @property
     def redundant_bytes(self) -> int:
+        """重复组里被判为「多余」的那部分体积总和（每组按 n-1 份计）。"""
         return sum(group.wasted_bytes for group in self.duplicates)
 
 
@@ -89,10 +107,27 @@ def _quick_digest(path: Path, size: int) -> str:
 
 
 def _normal(text: str) -> str:
+    """把文本归一化成可比较的骨架：小写 + 去掉空白与常见分隔符号。
+
+    只去符号不转全角/繁简：这一步是「同一份文字被不同工具写成不同样子」的
+    最小对齐，繁简与全半角差异交给相似度算法容忍，硬转会在误改字的边缘反复
+    出错（例如「著」与「着」并不是简单的简繁映射）。
+    """
     return re.sub(r"[\s._\-\[\]()（）·,，。:：/]+", "", (text or "").lower())
 
 
 def _filename_mismatch(track: Track) -> bool:
+    """判断「歌名标签」与「文件名」是否差异过大（疑似标签写串）。
+
+    先剥掉文件名开头的曲目序号再比：``01. 七里香`` 与标签里的 ``七里香``
+    是同一条信息，不剥序号会制造大量假警报。
+
+    ``a in b or b in a`` 直接判为一致：文件名常带歌手/专辑前缀
+    （``周杰伦 - 七里香``），包含关系说明信息对得上，不该报错。
+
+    阈值 0.55 偏宽松：这里的目标是「找出明显写错的行」，不是做精算，
+    误报比漏报更烦人 —— 用户会在几百条假警报里失去信任。
+    """
     title = track.working.title or track.original.title
     if not title:
         return False
@@ -107,6 +142,14 @@ def _filename_mismatch(track: Track) -> bool:
 
 
 def _group_albumartist_issues(tracks: list[Track], report: HealthReport) -> None:
+    """找出「同一目录同一专辑出现多个专辑艺术家」的情况。
+
+    分组键是 ``(目录, 专辑名)`` 而不是只按专辑名：``Greatest Hits`` 这种专辑名
+    在几十个歌手身上都存在，只按专辑名分组会把完全不同唱片混成一组。
+
+    ``names.discard("")`` 后再判断数量：有曲目的专辑艺术家是空的（合辑常见），
+    把空串算作一种「不同写法」会让每张合辑都报警，而空格本身不是矛盾。
+    """
     groups: dict[tuple[str, str], list[Track]] = defaultdict(list)
     for track in tracks:
         album = (track.working.album or track.original.album or "").strip()
@@ -209,6 +252,11 @@ def analyze_library(
 ) -> HealthReport:
     """生成曲库体检报告。``cancel`` 为可选的线程取消检查。"""
     def cancelled() -> bool:
+        """线程取消检查的薄封装：没有传入 ``cancel`` 时恒为 ``False``。
+
+        包一层而不是到处写 ``cancel and cancel()``：检查点分布在十几处循环里，
+        少写一次判空就会在无取消回调时抛 ``TypeError``。
+        """
         return bool(cancel and cancel())
 
     items = list(tracks)

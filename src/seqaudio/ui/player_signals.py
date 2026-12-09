@@ -73,6 +73,13 @@ class _SignalRow(QWidget):
     """一行：级名 + 状态徽标 + 说明。"""
 
     def __init__(self, key: str, parent: Optional[QWidget] = None):
+        """构建一行：级名（加粗、固定最小宽）+ 状态徽标 + 说明文字。
+
+        ``setMinimumWidth(64)`` 给级名：九级的名字长度不一（「重采样」「音量」
+        「输出」），不留最小宽度的话每行徽标会左右错位，看起来像没对齐的表格。
+
+        说明文字用 ``objectName=hint`` 走 QSS 弱色，与徽标形成主次。
+        """
         super().__init__(parent)
         self.setObjectName("signalRow")
         self.key = key
@@ -131,6 +138,11 @@ class PlayerSignalsPanel(QWidget):
         stage_keys: Optional[tuple[str, ...]] = None,
         parent: Optional[QWidget] = None,
     ):
+        """构建信号路径面板（九级行 + 计数器行 + 总述）。
+
+        ``FALLBACK_STAGE_KEYS`` 兜底：面板在引擎还没配置过信号路径时就要能显示，
+        用一组静态的级名建行，等第一次快照来了再按真实 key 校正。
+        """
         super().__init__(parent)
         self.setObjectName("signalPathPanel")
         keys = tuple(stage_keys or FALLBACK_STAGE_KEYS)
@@ -239,6 +251,7 @@ class PlayerSignalsPanel(QWidget):
         self._update_counters(counters, snapshot)
 
     def row_count(self) -> int:
+        """当前面板里的级数（正常为 9）。"""
         return len(self._rows)
 
     def row_status(self, key: str) -> str:
@@ -247,13 +260,21 @@ class PlayerSignalsPanel(QWidget):
         return row.badge.text() if row is not None else ""
 
     def row_detail(self, key: str) -> str:
+        """某一级的说明文字（测试与手工核对用）。"""
         row = self._rows.get(key)
         return row.detail_label.text() if row is not None else ""
 
     def summary_text(self) -> str:
+        """面板顶部的总述文字（供测试与手工核对）。
+
+        返回值已经过 ``_sanitize`` 处理：这里读的是控件文本而不是原始快照，
+        所以断言看到的就是用户看到的，不会出现「测试通过但界面仍显示
+        违规表述」这种错位。
+        """
         return self.summary_label.text()
 
     def counter_text(self, key: str) -> str:
+        """某个计数器当前的显示值（如 ``underruns``）。"""
         label = self.counter_values.get(key)
         return label.text() if label is not None else ""
 
@@ -304,6 +325,15 @@ class PlayerSignalsPanel(QWidget):
         return text or i18n.tr_text("未做软件改动")
 
     def _update_counters(self, counters: dict[str, Any], snapshot: Optional[dict[str, Any]]) -> None:
+        """刷新底部计数器小字（欠载 / 丢帧 / 重采样次数）。
+
+        每个值都 ``int()`` 并吞 ``TypeError``：计数器来自引擎快照，可能因为
+        刚开流而缺字段，也可能被 JSON 往返变成字符串。一个字段坏掉不该让
+        整行数字停在上一次的旧值。
+
+        采样率单独从 ``snapshot["rate"]`` 取而不是读计数器：它不在
+        ``Counters`` 里，属于信号路径的附属信息。
+        """
         for key in ("underruns", "dropped_frames", "resample_events"):
             value = counters.get(key, 0)
             try:
