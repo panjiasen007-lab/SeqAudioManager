@@ -136,6 +136,21 @@ def session_path() -> Path:
     return data_dir() / "playback_session.json"
 
 
+def tasks_dir() -> Path:
+    """任务存档目录（``data_dir()/tasks/``，每个任务一个 JSON 文件）。
+
+    为什么放在 ``data_dir()`` 下而不是 ``%LOCALAPPDATA%`` 或临时目录：任务存档
+    的用户价值就在「迁移/备份时能一起带走」—— 与 config.json 同目录，用户搬
+    一个目录就够。跟着 ``data_dir()`` 走，便携版自动落在 ``<程序目录>/data/tasks/``，
+    安装版与不可写环境自动落到 ``%APPDATA%/SeqAudioManager/tasks/``，两种形态
+    都不需要调用方判断。
+
+    这里**不**创建目录：读任务时目录可能还不存在（从没存过任务），调用方按
+    「没有存档」处理即可；写入方（``TaskStore.save``）自己 ``mkdir``。
+    """
+    return data_dir() / "tasks"
+
+
 def cache_dir() -> Path:
     """HTTP 磁盘缓存目录（存在则复用，不存在则创建）。
 

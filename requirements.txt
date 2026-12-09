@@ -12,6 +12,10 @@ sounddevice>=0.5.6     # 播放输出：PortAudio 绑定（WASAPI/DirectSound/MM
 # ---- 开发期工具（不进 EXE）----
 # pillow>=10            # tools/make_icon.py：源图抠透明底 + 导出多尺寸 ICO
 # scipy>=1.11           # tools/make_icon.py：形态学填洞 / 距离场羽化
+# pytest>=8.0           # 测试运行器（tests/ 全量 1088 条）
+# pytest-timeout>=2.3   # 单条用例硬超时：把"挂死"变成一条明确的失败，而不是整轮被 SIGTERM
+# pytest-xdist>=3.5     # 纯逻辑分片并行（core/net/pipeline）；player/ui 抢声卡，必须串行
+# pytest-env            # 让 pyproject 的 [tool.pytest.ini_options] env= 生效（QT_QPA_PLATFORM）
 
 # ---- 打包（开发期）----
 # pyinstaller>=6.0       # 默认打包器：python build.py（零编译依赖）

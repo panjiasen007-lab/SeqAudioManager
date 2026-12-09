@@ -27,8 +27,11 @@ dependencies = [
 [project.optional-dependencies]
 build = ["pyinstaller>=6.0", "py7zr>=0.21", "pillow>=10", "scipy>=1.11"]
 # 测试期工具（不进 EXE）：timeout 防单条用例挂死拖垮整轮；xdist 用于纯逻辑
-# 分片并行。GUI 用例共享一个 QApplication 且会抢占音频设备，**不要**对它们并行。
-test = ["pytest>=8.0", "pytest-timeout>=2.3", "pytest-xdist>=3.5"]
+# 分片并行；env 让下面 [tool.pytest.ini_options] 的 env= 段真正生效 ——
+# 没有它 pytest 只会静默忽略那个键，QT_QPA_PLATFORM 退回各测试文件顶部的
+# os.environ.setdefault，而在 import 阶段才设可能已经晚了。
+# GUI 用例共享一个 QApplication 且会抢占音频设备，**不要**对它们并行。
+test = ["pytest>=8.0", "pytest-timeout>=2.3", "pytest-xdist>=3.5", "pytest-env>=1.1"]
 
 [tool.pytest.ini_options]
 # 只扫 tests，避免误收集 build/ 下 PyInstaller 生成的副本。
