@@ -13,14 +13,14 @@
 </p>
 
 <p align="center">
-  <img alt="version" src="https://img.shields.io/badge/version-1.8.2-4d7cfe">
+  <img alt="version" src="https://img.shields.io/badge/version-1.8.3-4d7cfe">
   <img alt="license" src="https://img.shields.io/badge/license-GPL--3.0-34d399">
   <img alt="platform" src="https://img.shields.io/badge/platform-Windows%20%7C%20HarmonyOS-185fa5">
   <img alt="python" src="https://img.shields.io/badge/python-3.10%2B-3776ab">
 </p>
 
 <p align="center">
-  Windows 版（根目录）与 HarmonyOS PC 版（<a href="harmony/README.md">harmony/</a>）同仓维护，版本号统一为 v1.8.2。
+  Windows 版（根目录）与 HarmonyOS PC 版（<a href="harmony/README.md">harmony/</a>）同仓维护，版本号统一为 v1.8.3。
 </p>
 
 ---
@@ -35,6 +35,8 @@ Windows 本地音乐管理与播放工具：批量处理元数据，也把「听
 
 **真假无损鉴定** —— 频谱分析判断是真无损还是 MP3 转码伪装（含 DSD 专门判据）；可疑文件一键清理，可送回收站或软件隔离区，随时可还原并附频谱图复核。
 
+**一键歌曲去重** —— 四档判定按证据强度分层：**D1 字节同一**（大小 + 首/中/尾各 1MB SHA1）、**D2 内容指纹**（12 维音高类别序列，全曲取 15%/50%/85% 三段 × 20 秒，段内对角余弦取中位数，默认阈值 0.92，跨格式可比）、**D3 标签元数据**（标题 + 歌手 + 时长门）、**D4 文件名基干**（剥掉 `Copy` / `副本` / `拷贝` / `(2)` 等尾部标记后比基干是否相同）。分档独立成组、互不跨档传递，同一组内可混合档位；组内保留项按 7 项字典序自动选定（无损优先 → 位深/采样率 → 码率 → 时长完整 → 标签与封面完整度 → 路径更浅更短 → 修改时间更早），也可手动勾选。**每组至少保留一个文件由代码层强制校验**，UI 与清理入口各校一次；清理走回收站 / 隔离区 / 彻底删除三级，默认回收站，播放中的文件先停播再清理。D4 档默认隐藏、默认不勾选。
+
 **完整播放能力** —— 队列、播放 / 暂停 / 上下曲 / 进度 / 音量 / 播放模式；正在播放的曲目会在列表里自动定位、高亮并带 ▶ 标记；**31 段图形均衡器**（曲线预览 + 内置预设 + 自定义预设保存）、信号路径面板、迷你播放条、自定义播放列表；主界面透明度 10–100% 可调。
 
 **输出后端** —— MME / DirectSound / WASAPI / WDM-KS 可选（ASIO 当前构建不支持），共享 / 独占 / 严格独占三档，按后端过滤设备；后端 × 模式逐项做真实开流验证。首次启动默认**共享**模式，之后按用户上次的选择恢复；切到独占会提示「系统音量失效、请用播放条音量」。
@@ -42,6 +44,34 @@ Windows 本地音乐管理与播放工具：批量处理元数据，也把「听
 **外观与分发** —— 11 套主题、8 种界面语言；提供 Windows 安装包与免安装绿色版。
 
 > 授权：**GNU General Public License v3.0**。随包 20 款界面/数据字体均为 SIL OFL 1.1，可自由分发。
+
+### V1.8.3 更新摘要
+
+**工程收口（注释 / 无效代码 / 字体 / 安全路由 / 玻璃拟态）+ 一键歌曲去重 + 工具栏八列功能分区。**
+
+**工程收口（v1.8.3 同版交付）**
+
+- **全量中文注释**：**1 819 / 1 819 个函数/方法** 补全中文 docstring（覆盖率 **82.3% → 100%**）。注释只写「为什么」不写「做什么」—— 例如替换顺序为何不能反、空格键为何必须走应用级事件过滤器、`except BaseException` 为何不能收窄成 `Exception`。
+- **无效代码与字体清理**：删掉无用字体与死代码，**随包字体收敛为 10 款**（8 套 SIL OFL 1.1，授权文本随包）；打包期把 4 款 CJK 字体换成子集版，**解压态省 28.5 MB**。
+- **废弃测试路由收紧**：`--selftest` / `--selftest-file` / `--selftest-scan` / `--selftest-dedup` 在发布版**默认禁用**，需显式设置 `SEQAUDIO_ALLOW_SELFTEST=1` 才生效，避免成为无鉴权的本地后门。
+- **玻璃拟态界面**：低饱和配色、半透明磨砂面板、柔和阴影、细描边、圆角适中，支持深色模式；**完全保留原有布局、控件位置与面板分区**（842 个控件坐标零差异），**只改视觉不改功能排布**。2K 设计稿见 `docs/design/`。
+- **体积**：便携包 **99.2 → 79.0 MB（−20.4%）**，安装包 **181.8 → 157.7 MB（−13.2%）**。
+- **打包自检全绿**：内置 ffmpeg 7.1（83.6 MB）、`sacd_extract`、5 个 hostapi（含 ASIO）、20 个输出设备、37 种支持格式。
+
+**功能**
+
+- **一键歌曲去重**：四档递进判定找出重复曲目 —— D1 字节抽样哈希（大小 + 首/中/尾各 1 MB SHA1）→ D2 chroma 内容指纹（12 维音高类、16 kHz、3 段 × 20 s 取 15%/50%/85%、段内对角余弦中位数、阈值 0.92）→ D3 标签元数据 → D4 文件名基干。分档独立成组、不跨档传递；组内可混合档位。
+
+- **一键歌曲去重**：四档递进判定找出重复曲目 —— D1 字节抽样哈希（大小 + 首/中/尾各 1 MB SHA1）→ D2 chroma 内容指纹（12 维音高类、16 kHz、3 段 × 20 s 取 15%/50%/85%、段内对角余弦中位数、阈值 0.92）→ D3 标签元数据 → D4 文件名基干。分档独立成组、不跨档传递；组内可混合档位。
+- **自动选保留项**：7 项字典序规则（无损优先 → 位深 → 采样率 → 时长 → 大小 → 路径深度 → 文件名），每组至少留 1 个由代码层强制。
+- **三级安全清理**：回收站 / 隔离区 / 彻底删除，复用体检的三级安全语义；隔离区支持字节级还原与歌词跟随。
+- **审查界面**：左右分栏 —— 左侧重复组列表、右侧组内明细，逐组可改保留项；扫描走 `QThread` 四阶段、支持随时中止。
+- **指纹缓存增量复用**：按 `sha1(路径|大小|mtime|算法版本)` 落 `cache/dedup/`，二次扫描同一曲库不再重算。
+- **工具栏改为八列功能分区**：15 个按钮按语义切成「导入 / 列表 / 歌单 / 处理 / 写入 / 检查 / 清理 / 视图」八列，每列 ≤ 2 个按钮、带小标题与极淡圆角底座；语义相邻的按钮物理相邻，扫视成本从「读 15 个词」降到「看 8 个标题」，且长语言（德/俄/法）不再把按钮挤到下一行。
+- **窄窗文案自动省略**：俄/法语在 1040 最小窗下总宽超过可用宽度时，按钮显示省略号（`Добавить файл…`），tooltip 首行始终给完整文案。
+- **修复「删除选中」在 8 种语言界面印中文**：该词条此前缺失于翻译表，非简体中文界面全部回退成中文。
+
+**注**：v1.9.0 的计划见 [`docs/v1.9.0-功能优化计划.md`](docs/v1.9.0-功能优化计划.md)。当前已知待办：鸿蒙版本号仍停 1.8.2（Windows 已 1.8.3）、全量 `pytest tests/` 仍会超时。
 
 ### V1.8.0 更新摘要
 
@@ -855,6 +885,7 @@ Opus 不在盲区：fullband 上限就是 20kHz，截止 20.05kHz、之上 −96
 - CUE 解析与整轨标签补全（模式 1）、GBK/UTF-16 乱码修复
 - CUE 整轨分轨显示 ✅（多轨 CUE 展开成列表里的每一首，标题/歌手/时长/轨号取自 CUE）
 - CUE 分轨导出 ✅（整轨切成独立 FLAC，标签取自 CUE，歌词按「歌名+歌手+分轨时长」联网匹配）
+- 一键歌曲去重 ✅（四档判定 D1 字节同一 / D2 chroma 内容指纹 / D3 标签元数据 / D4 文件名基干；分档独立成组不跨档传递；7 项字典序自动选保留项；每组至少留 1 个由代码层强制；回收站 / 隔离区 / 彻底删除三级清理）
 - 数据源优先级、限流、熔断、缓存
 
 **P1+（已实现）**
@@ -896,7 +927,7 @@ AcoustID 音频指纹、任务断点续处理。
 ## 授权与致谢
 
 本项目以 **GNU General Public License v3.0**（`GPL-3.0-or-later`）发布，协议全文见
-`LICENSE`。这意味着你可以自由使用、修改、再分发；如果分发修改版，需要同样以
+`assets/LICENSE`。这意味着你可以自由使用、修改、再分发；如果分发修改版，需要同样以
 GPLv3 提供源代码。
 
 第三方组件与字体授权见 `THIRD-PARTY.md`，字体授权全文在 `assets/fonts/` 下。
@@ -918,6 +949,8 @@ A Windows local music manager and player: batch metadata processing, and listeni
 **Metadata, end to end** — batch import → online matching (MusicBrainz / iTunes / NetEase Cloud Music / QQ Music) → cover art (Cover Art Archive with remote fallback) and lyrics (LRCLib / NetEase / QQ Music) → tag-watermark cleanup → safe tag writing → batch rename → CSV reports, plus one cover per folder and a library health check.
 
 **Fake-lossless detection** — spectrum analysis tells genuine lossless from a disguised MP3 transcode (with dedicated DSD criteria); suspicious files are cleaned in one click, sent to the Recycle Bin or the app's quarantine, recoverable with a spectrum chart for verification.
+
+**One-click duplicate finding** — four tiers of evidence, strongest first: **D1 byte-identical** (size + SHA1 of the first/middle/last 1 MB), **D2 content fingerprint** (a 12-bin pitch-class sequence; three 20-second samples at 15% / 50% / 85% of the track, median of within-segment diagonal cosine, default threshold 0.92, works across formats), **D3 tag metadata** (title + artist + duration gate) and **D4 filename stem** (trailing `Copy` / `副本` / `拷贝` / `(2)` markers stripped before comparing stems). Tiers group independently and never propagate across tiers, so a single group may mix tiers. The keeper in each group is picked automatically by a 7-key lexicographic order (lossless first → bit depth / sample rate → bitrate → complete duration → tag and cover completeness → shallower, shorter path → earlier mtime), and can be overridden by selection. **"Keep at least one file per group" is enforced in code**, checked twice — once in the dialog and once at the cleanup entry point; cleanup goes through Recycle Bin / quarantine / permanent delete, Recycle Bin by default, and a playing file is stopped before it is touched. D4 groups are hidden and unchecked by default.
 
 **Full playback** — queue, play/pause, previous/next, progress, volume and play modes; the playing track is auto-located, highlighted and marked with ▶ in the list; a **31-band graphic equalizer** (curve preview, built-in presets and custom preset saving), signal-path panel, mini player, custom playlists; main-window opacity adjustable 10–100%.
 
@@ -1658,7 +1691,7 @@ Dedicated handling for Chinese libraries and lossless resources:
 
 ## License & acknowledgements
 
-Released under the **GNU General Public License v3.0** (`GPL-3.0-or-later`); see `LICENSE`. You may freely use, modify and redistribute; if you distribute a modified version you must provide the source under GPLv3 as well.
+Released under the **GNU General Public License v3.0** (`GPL-3.0-or-later`); see `assets/LICENSE`. You may freely use, modify and redistribute; if you distribute a modified version you must provide the source under GPLv3 as well.
 
 Third-party components and font licenses are in `THIRD-PARTY.md`; the full font license texts are under `assets/fonts/`. The complete GPLv3 text is also available offline via About → Open-source license.
 
