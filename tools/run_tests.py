@@ -9,12 +9,40 @@
 结果，排查成本从「翻整轮日志」降到「看一行表」。
 
 分片顺序按依赖方向由底向上：core → net → pipeline → player → ui。
+其中 core / net / pipeline 三片**并发**跑（它们不碰声卡、不建 QApplication），
+player 与 ui 两片必须**串行**且排在它们之后 —— 那两片真开输出流，并发会互相
+抢同一张声卡，撞出 -9985「设备不可用」，是"越并行越慢且越红"的典型场景。
 下层红了就先停下，因为上层用例大量依赖下层的正确性，继续跑只会生产一堆派生
 失败、把真正的根因埋掉（要全跑完看全貌就加 ``--keep-going``）。
 
 ``tests/test_core.py`` 是个例外：它一个文件同时覆盖 core / net / pipeline
 三层。这里用 AST 反查每个 ``TestCase`` 的类体引用了哪一层模块，按类分派到
 对应分片 —— 而不是维护一串手写类名，类改名或新增用例时不用回来改本脚本。
+
+两条踩过的坑，判断「到底跑没跑过」时先看这里
+--------------------------------------------
+**坑一：``echo "rc=$?"`` 打印的不是 pytest 的退出码。**
+
+    python -m pytest ... > log 2>&1; echo "rc=$?"; tail -3 log
+
+当这条命令被当成"后台任务"托管时，托管方看到的是**外层 shell 的退出码**——
+只要最后那条 ``tail`` 成功，整条命令就报 ``exit code 0``，哪怕 pytest 是被
+SIGTERM/SIGKILL 中途打死的。``rc=137`` 只会出现在 stdout，不会进日志文件。
+所以「见到 exit code 0」不等于「测试通过」，必须去看日志末尾有没有
+``N passed in Xs`` 这一行；没有汇总行就是没跑完。
+
+**坑二：日志里的进度百分比会骗人，别用它判断挂死。**
+
+pytest 的输出重定向到文件时是块缓冲，进度条（``[ 93%]``）天然滞后于真实
+进度。看到日志停在 93% 十分钟不动，很可能只是缓冲没刷，进程仍在正常跑。
+判断"是否真挂死"的正确手段是 faulthandler：
+
+    python -m pytest tests/ -q -o faulthandler_timeout=90 > log 2>&1
+
+超时未返回的用例会被强制转储全部线程栈并终止进程。**没有转储 = 没有单条
+用例超时 = 不是挂死**，剩下的只是慢。用进度百分比猜，只会把「慢」误判成
+「死」，然后去改一处根本没坏的代码。
+
 """
 
 from __future__ import annotations
@@ -312,6 +340,40 @@ def run_shard(shard: Shard, timeout: float, verbose: bool, workers: int = 0) -> 
     return result
 
 
+def _parallel_width(shard_count: int) -> int:
+    """并行批次的线程数：正好等于分片数，且上限 3。
+
+    不用 ``os.cpu_count()``：这里并行的对象是**子进程**，线程只是等 IO。
+    开更多线程不会更快，反而在用户只跑 ``--layer core`` 时白白占资源。
+    """
+    return max(1, min(3, shard_count))
+
+
+def _run_parallel(
+    shards: list["Shard"], timeout: float, verbose: bool
+) -> list["ShardResult"]:
+    """并发跑一组分片，按传入顺序返回结果。
+
+    为什么用线程而不是直接并发进程：``run_shard`` 内部已经是
+    ``subprocess.run``（真正的并行发生在子进程里），线程只是负责同时等它们。
+    用 ``ThreadPoolExecutor`` 比手写 ``Popen`` 轮询简单得多，也不会漏掉超时。
+
+    为什么按传入顺序返回：汇总表的行序应当稳定（core/net/pipeline），
+    否则每次跑出来的表顺序都不一样，没法与人眼记忆和历史记录对照。
+    """
+    from concurrent.futures import ThreadPoolExecutor
+
+    if not shards:
+        return []
+    width = _parallel_width(len(shards))
+    with ThreadPoolExecutor(max_workers=width) as pool:
+        futures = [
+            pool.submit(run_shard, shard, timeout, verbose, 0) for shard in shards
+        ]
+        # 保持声明顺序：并行完成顺序随机，但表必须稳定
+        return [future.result() for future in futures]
+
+
 def print_report(results: list[ShardResult]) -> None:
     """打印中文汇总表（等宽对齐）。"""
     header = (
@@ -323,8 +385,11 @@ def print_report(results: list[ShardResult]) -> None:
     print(header)
     print("-" * len(header))
     for result in results:
+        # 并行分片的耗时后面缀 ``*``：各片是同时跑的，把它们相加会得到一个
+        # 大于真实墙钟的"假总和"，标注出来避免看表的人误判总成本。
+        mark = "*" if result.layer in _PARALLEL_SAFE else ""
         print(
-            f"{result.layer:<10}{result.node_count:>8}{result.passed:>8}"
+            f"{result.layer + mark:<10}{result.node_count:>8}{result.passed:>8}"
             f"{result.skipped:>8}{result.failed + result.errors:>8}"
             f"{result.seconds:>12.1f}  {result.status_text:<10}"
         )
@@ -333,7 +398,13 @@ def print_report(results: list[ShardResult]) -> None:
     total_passed = sum(item.passed for item in results)
     total_skipped = sum(item.skipped for item in results)
     total_failed = sum(item.failed + item.errors for item in results)
-    total_seconds = sum(item.seconds for item in results)
+    # 并行分片是同时跑的，相加会得到一个大于真实墙钟的"假总和"。这里按
+    # 「并行批次取最大值 + 串行各片相加」算真实累计耗时，与用户实际等待一致。
+    parallel_seconds = max(
+        (item.seconds for item in results if item.layer in _PARALLEL_SAFE), default=0.0)
+    serial_seconds = sum(
+        item.seconds for item in results if item.layer not in _PARALLEL_SAFE)
+    total_seconds = parallel_seconds + serial_seconds
     # 退出码非零但计数全 0（收集失败、内部错误、超时）时不能显示「全部通过」：
     # 那正是最需要被看见的一类失败 —— 一条用例都没跑起来，计数自然全是 0。
     broken = [item.layer for item in results if not item.ok]
@@ -409,14 +480,33 @@ def main(argv: list[str] | None = None) -> int:
     for shard in shards:
         print(f"  {shard.layer:<10}{len(shard.nodes):>3} 个测试节点")
 
+    # 纯逻辑三片并发、真实设备两片串行。分片的耗时分布是极不均匀的：三片逻辑
+    # 层加起来不到 20 秒，而 player/ui 各两百秒上下。串行跑等于让三片逻辑层
+    # 白等两百秒，并发之后它们完全被 player/ui 的耗时吸收。
+    parallel = [s for s in shards if s.layer in _PARALLEL_SAFE]
+    serial = [s for s in shards if s.layer not in _PARALLEL_SAFE]
+
     results: list[ShardResult] = []
-    for shard in shards:
-        workers = args.workers if (args.workers > 0 and shard.layer in _PARALLEL_SAFE) else 0
-        hint = f"，{workers} 进程并行" if workers else "，串行"
-        print(f"\n>>> 开始 {shard.layer}（整片上限 {args.timeout:.0f} 秒{hint}）", flush=True)
-        result = run_shard(shard, args.timeout, args.verbose, workers)
+    if parallel:
+        print(f"\n>>> 并行批次：{' + '.join(s.layer for s in parallel)}"
+              f"（{_parallel_width(len(parallel))} 线程，各片上限 {args.timeout:.0f} 秒）",
+              flush=True)
+        for result in _run_parallel(parallel, args.timeout, args.verbose):
+            results.append(result)
+            print(f"<<< {result.layer} {result.status_text}，用时 {result.seconds:.1f} 秒（并行）",
+                  flush=True)
+        failed = [r.layer for r in results if not r.ok]
+        if failed and not args.keep_going:
+            print(f"并行批次有分片未通过（{'、'.join(failed)}），停止后续分片"
+                  "（--keep-going 可继续）。")
+            print_report(results)
+            return 1
+
+    for shard in serial:
+        print(f"\n>>> 开始 {shard.layer}（整片上限 {args.timeout:.0f} 秒，串行）", flush=True)
+        result = run_shard(shard, args.timeout, args.verbose, 0)
         results.append(result)
-        print(f"<<< {shard.layer} {result.status_text}，用时 {result.seconds:.1f} 秒")
+        print(f"<<< {shard.layer} {result.status_text}，用时 {result.seconds:.1f} 秒", flush=True)
         if not result.ok and not args.keep_going:
             print(f"分片 {shard.layer} 未通过，停止后续分片（--keep-going 可继续）。")
             break

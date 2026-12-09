@@ -969,5 +969,196 @@ class TestAsioUsableDevice(unittest.TestCase):
             self.assertTrue(dev_mod._asio_open_stream_ok(device, 44100, 2))
 
 
+class TestAsioReasonCache(unittest.TestCase):
+    """``_asio_reason_text`` 的进程内缓存（v1.9 性能收口）。
+
+    这段文案在启动装配、桥接启动、设备变化三处都会刷新，而每次探测在空壳
+    ASIO 驱动上要等 0.7~1.1 秒甚至更久。不缓存等于让用户为一句 tooltip
+    白等；但缓存写错（用真值判断、或漏掉某个 return）会让用户永远看到旧结论。
+    下面几条分别钉住这几种错法。
+    """
+
+    def setUp(self) -> None:
+        """取模块引用并清空缓存，保证用例之间不串味。"""
+        from seqaudio.ui import main_window as mw
+
+        self.mw = mw
+        mw.clear_asio_reason_cache()
+        self.addCleanup(mw.clear_asio_reason_cache)
+
+    def _patch_devices(self, *, reason: str = "", usable: bool = True,
+                       backend: bool = True) -> dict[str, int]:
+        """打桩三个设备查询入口，返回调用计数。
+
+        ``_asio_reason_text`` 内部是「局部导入 devices」，所以这里 patch 的是
+        ``seqaudio.player.devices`` 上的属性，而不是 main_window 上的名字。
+        """
+        calls = {"usable": 0, "reason": 0}
+
+        def fake_usable():
+            """记录开流验证被调用了几次。"""
+            calls["usable"] += 1
+            return object() if usable else None
+
+        def fake_reason():
+            """记录原因查询被调用了几次。"""
+            calls["reason"] += 1
+            return reason
+
+        for patcher in (
+            mock.patch("seqaudio.player.devices.asio_unavailable_reason",
+                       side_effect=fake_reason),
+            mock.patch("seqaudio.player.devices.backend_present",
+                       return_value=backend),
+            mock.patch("seqaudio.player.devices.asio_usable_device",
+                       side_effect=fake_usable),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        return calls
+
+    def test_probe_result_is_cached(self) -> None:
+        """ASIO 不可用 → 第二次调用不得再探一次。"""
+        calls = self._patch_devices(usable=False)
+        first = self.mw._asio_reason_text()
+        second = self.mw._asio_reason_text()
+        self.assertEqual(first, second)
+        self.assertEqual(calls["usable"], 1, "第二次调用必须命中缓存")
+        self.assertEqual(calls["reason"], 1)
+
+    def test_empty_string_is_a_valid_cached_result(self) -> None:
+        """空串（ASIO 可用、无需提示）也是有效缓存值。
+
+        这条专门防「用真值判断」这种错法：``if not _ASIO_REASON_CACHE`` 会把
+        空串当成"尚未探测"，于是每次调用都重新探一遍 —— 而空串恰恰是最常见的
+        情况（ASIO 正常的机器）。
+        """
+        calls = self._patch_devices(usable=True)
+        first = self.mw._asio_reason_text()
+        second = self.mw._asio_reason_text()
+        self.assertEqual(first, "")
+        self.assertEqual(second, "")
+        self.assertEqual(calls["usable"], 1,
+                         "空串被当成未探测会导致永远重探（真值判断的典型 bug）")
+
+    def test_switched_off_branch_is_cached(self) -> None:
+        """``switched_off`` 早退分支也要写缓存，不能每次都重查原因。"""
+        calls = self._patch_devices(reason="switched_off")
+        first = self.mw._asio_reason_text()
+        second = self.mw._asio_reason_text()
+        self.assertTrue(first)
+        self.assertEqual(first, second)
+        self.assertEqual(calls["reason"], 1, "早退分支漏写缓存会让它永远重查")
+
+    def test_refresh_bypasses_cache(self) -> None:
+        """``refresh=True`` 强制重探（热插拔/换后端场景需要它）。"""
+        calls = self._patch_devices(usable=False)
+        self.mw._asio_reason_text()
+        self.mw._asio_reason_text(refresh=True)
+        self.assertEqual(calls["usable"], 2, "refresh=True 必须绕过缓存")
+
+    def test_clear_cache_forces_reprobe(self) -> None:
+        """显式清缓存后必须重探 —— 用例与热插拔都依赖这个入口。"""
+        calls = self._patch_devices(usable=False)
+        self.mw._asio_reason_text()
+        self.mw.clear_asio_reason_cache()
+        self.mw._asio_reason_text()
+        self.assertEqual(calls["usable"], 2)
+
+
+class TestAsioReasonRefreshOnHotplug(unittest.TestCase):
+    """设备表变化后必须重探原因文案，否则 tooltip 停在旧结论上。"""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        """确保有 QApplication（要建真主窗口）。"""
+        from PySide6.QtWidgets import QApplication
+
+        cls.app = QApplication.instance() or QApplication([])
+
+    def setUp(self) -> None:
+        """建主窗口，并屏蔽构造期的可写探测与主题应用。"""
+        from seqaudio.core.config import Settings
+        from seqaudio.ui import main_window as mw
+
+        self.mw_mod = mw
+        mw.clear_asio_reason_cache()
+        self.addCleanup(mw.clear_asio_reason_cache)
+        for patcher in (
+            mock.patch("seqaudio.core.paths._writable", return_value=True),
+            mock.patch.object(mw.MainWindow, "apply_theme", autospec=True),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.window = mw.MainWindow(
+            Settings(offline_mode=True, online_enabled=False, ui_close_action="quit"))
+        self.addCleanup(self._dispose)
+
+    def _dispose(self) -> None:
+        """按 M1 修好的顺序销毁窗口，避免累积拖挂后续文件。"""
+        from PySide6.QtCore import QEvent
+
+        window = self.window
+        for step in (
+            lambda: window.player_bridge.shutdown(),
+            window.detach_global_event_filter,
+            window.hide,
+        ):
+            try:
+                step()
+            except Exception:  # noqa: BLE001
+                pass
+        # 关键顺序：**先**把窗口活着时排队的 singleShot 跑完，**再** deleteLater。
+        # 主窗口构造期会 post ``QTimer.singleShot(0, ...)`` 去点某个按钮；若直接
+        # 销毁，那些回调会留到下一个用例的 processEvents 才执行，届时控件已释放，
+        # 报 "Internal C++ object already deleted"，并且错算到下一条用例头上。
+        try:
+            self.app.processEvents()
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            window.deleteLater()
+            self.app.sendPostedEvents(None, QEvent.DeferredDelete)
+            self.app.processEvents()
+        except Exception:  # noqa: BLE001
+            pass
+        self.window = None
+
+    def test_device_change_reprobes_reason_text(self) -> None:
+        """轮询发现设备表变化 → ``_asio_reason_text(refresh=True)``。
+
+        少了这次强制重探，用户拔掉 ASIO 声卡后界面仍写着"可用"，直到下次重启 ——
+        而热插拔轮询存在的意义正是"不用重启就跟上设备表"。
+        """
+        fake_change = SimpleNamespace(
+            changed=True, added=(), removed=(), default_changed=False)
+        self.window._device_watcher = SimpleNamespace(poll_once=lambda: fake_change)
+
+        calls: list[bool] = []
+
+        def fake_reason(refresh: bool = False) -> str:
+            """记录 refresh 实参。"""
+            calls.append(bool(refresh))
+            return ""
+
+        # 把面板刷新与信号刷新一并挡住：它们会往事件循环里 post
+        # ``QTimer.singleShot(0, ...)``，用例销毁窗口后才轮到执行，会踩到已释放的
+        # C++ 控件（libshiboken: Internal C++ object already deleted）。
+        # 本用例只关心「原因文案有没有带 refresh=True」，无关的刷新一律不跑。
+        with mock.patch.object(self.mw_mod, "_asio_reason_text",
+                               side_effect=fake_reason), \
+                mock.patch.object(self.window, "_asio_present", return_value=False), \
+                mock.patch.object(self.window, "_refresh_dop_state"), \
+                mock.patch.object(self.window, "_refresh_device_status"), \
+                mock.patch.object(self.window, "_refresh_signal_panel"), \
+                mock.patch.object(self.window.settings_panel, "set_output_devices"):
+            self.window._poll_device_change()
+        # 立刻消化残留事件，别留到 tearDown 的 deleteLater 之后再执行。
+        self.app.processEvents()
+
+        self.assertIn(True, calls,
+                      "设备表变化后必须强制重探原因文案（refresh=True）")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

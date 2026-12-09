@@ -130,8 +130,35 @@ AUDIO_FILE_FILTER = (
 )
 
 
-def _asio_reason_text() -> str:
+#: ``_asio_reason_text()`` 的进程内缓存。
+#:
+#: 空壳 ASIO 驱动（驱动残留、硬件已拔）的一次探测要等 **0.7~1.1 秒**甚至更久
+#: （驱动侧超时，见 ``devices.py`` 里关于空壳驱动的说明）。这段文案在启动装配、
+#: 桥接启动、设备变化三处都会刷新，不缓存的话用户每次启动都要为一句 tooltip
+#: 白等；而且同一份信息 ``_asio_present()`` 早就缓存过了，旁边再探一次纯属重复。
+#:
+#: ``None`` 表示"尚未探测"；**空串是有效结果**（ASIO 可用、无需提示），所以判断
+#: 必须用 ``is None``，不能用真值判断 —— 否则空串会被当成"没探过"，永远重探。
+_ASIO_REASON_CACHE: Optional[str] = None
+
+
+def clear_asio_reason_cache() -> None:
+    """清空 ASIO 原因文案的进程内缓存（**测试与热插拔专用**）。
+
+    为什么必须有这个显式入口而不是"靠缓存自己过期"：用例会 patch
+    ``asio_unavailable_reason`` / ``asio_usable_device`` 来造各种分支，若不先
+    清缓存就会读到上一个用例留下的值 —— 那种失败与用例本身毫无关系，极难排查。
+    热插拔后同样需要它：设备表变了，旧结论不再可信。
+    """
+    global _ASIO_REASON_CACHE
+    _ASIO_REASON_CACHE = None
+
+
+def _asio_reason_text(refresh: bool = False) -> str:
     """ASIO 不可用的**可行动原因**文案（可用时返回空串）。
+
+    ``refresh=True`` 强制重探并覆盖缓存：只在设备表变化（热插拔 / 换后端）
+    这类「旧结论可能已失效」的场景使用。默认走缓存。
 
     为什么"灰掉"还不够、非要说原因（设计 R2 措辞）：四种情况四种修法 ——
     用户自己 ``--no-asio`` 关的 → 去掉参数重启；包体缺
@@ -142,25 +169,35 @@ def _asio_reason_text() -> str:
     写成模块级函数而不是方法：若干界面用例用最小替身混入 ``MainWindow`` 的
     个别方法，能力查询不该逼它们再造一个属性。
     """
+    global _ASIO_REASON_CACHE
+    if _ASIO_REASON_CACHE is not None and not refresh:
+        return _ASIO_REASON_CACHE
+
+    def _remember(text: str) -> str:
+        """写入缓存并返回，避免每个分支都写一遍赋值。"""
+        global _ASIO_REASON_CACHE
+        _ASIO_REASON_CACHE = text
+        return text
+
     try:
         from ..player import devices as dev_mod  # 局部导入：只在这里需要
 
         reason = dev_mod.asio_unavailable_reason()
     except Exception:  # noqa: BLE001 - 原因查询失败不该影响界面
         log.debug("查询 ASIO 不可用原因失败", exc_info=True)
-        return ""
+        return _remember("")
     if reason == "switched_off":
-        return i18n.tr("dev_asio_switched_off")
+        return _remember(i18n.tr("dev_asio_switched_off"))
     if reason == "load_failed":
-        return i18n.tr("dev_asio_load_failed")
+        return _remember(i18n.tr("dev_asio_load_failed"))
     if reason == "" and dev_mod.backend_present("asio"):
         # 构建与开关都没问题、还是不可用 → 就是"枚举得到但探测不通过"这一种了
         try:
             if dev_mod.asio_usable_device() is None:
-                return i18n.tr("dev_asio_probe_failed")
+                return _remember(i18n.tr("dev_asio_probe_failed"))
         except Exception:  # noqa: BLE001 - 探测失败本身就用探测失败文案
-            return i18n.tr("dev_asio_probe_failed")
-    return ""
+            return _remember(i18n.tr("dev_asio_probe_failed"))
+    return _remember("")
 
 
 #: 功能区（八列按钮区）高度上限，单位 px。
@@ -794,6 +831,9 @@ class MainWindow(QMainWindow):
             bridge.list_output_devices(backend), scoped=True
         )
         self._asio_present(refresh=True)
+        # 设备表刚变过：原因文案必须重探，否则 tooltip 会停在旧结论上
+        # （例如用户刚拔掉 ASIO 声卡，界面还写着"可用"）。
+        _asio_reason_text(refresh=True)
         self._refresh_asio_state()
         # 引擎侧按新的设备表重算信号路径，再让面板立刻取新快照
         bridge.refresh_signal()
@@ -5122,6 +5162,9 @@ class MainWindow(QMainWindow):
         if watcher is not None:
             watcher.reset(key)
         self._asio_present(refresh=True)
+        # 设备表刚变过：原因文案必须重探，否则 tooltip 会停在旧结论上
+        # （例如用户刚拔掉 ASIO 声卡，界面还写着"可用"）。
+        _asio_reason_text(refresh=True)
         self._refresh_asio_state()
         self._refresh_dop_state()
         self._refresh_device_status()

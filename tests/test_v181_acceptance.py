@@ -1043,6 +1043,11 @@ class TestRealWindowIntegration(_TmpDir):
 
     第 5、6 条断言在单元层都过了之后，这里再验一次「真窗口里的接线」：
     引擎事件槽 → 刷新入口 → 面板，以及 3 s 定时器槽 → 只刷一次。
+
+    ``apply_theme`` 在这里被打桩，**不是**"主题不用测了"：主题应用的完整覆盖在
+    ``test_ui_modes_independent.py::TestMiniPlayer::test_theme_and_i18n_follow``
+    （真 apply_theme + 8 语言 × 主题组合）。本类验的是事件槽接线，与主题渲染
+    无关；让每条用例都付一次全量 QSS 重刷（约 20 s）属于职责重叠，不是覆盖。
     """
 
     def setUp(self) -> None:
@@ -1052,6 +1057,14 @@ class TestRealWindowIntegration(_TmpDir):
         from seqaudio.ui.main_window import MainWindow
 
         self.app = QApplication.instance() or QApplication([])
+        # apply_theme 会在整棵控件树上重刷 QSS，单次约 5 s、一次构造触发多次；
+        # 而本类四条断言全在事件槽/定时器上，一条也不读样式。打桩之后它们从
+        # 各 20 s 降到亚秒级，检测能力不变（见类 docstring：真主题覆盖在别处）。
+        # addCleanup 后进先出：这里先注册 stop，随后注册的 _dispose_window 会
+        # 先执行，正好保证"窗口销毁之后才恢复原函数"。
+        theme_patcher = mock.patch.object(MainWindow, "apply_theme", autospec=True)
+        theme_patcher.start()
+        self.addCleanup(theme_patcher.stop)
         self.window = MainWindow(Settings(offline_mode=True, online_enabled=False))
         # addCleanup 是后进先出：deleteLater 必须先于 close 注册，才会在
         # close 之后执行，否则先注册的 close 会先跑、把窗口关成「已隐藏但没销毁」。

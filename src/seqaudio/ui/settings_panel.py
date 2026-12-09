@@ -945,7 +945,9 @@ class SettingsPanel(QWidget):
         button_row.setSpacing(8)
         self.probe_button = QPushButton(i18n.tr("dev_probe_again"))
         self.probe_button.setObjectName("ghost")
-        self.probe_button.clicked.connect(self._refresh_capability)
+        # clicked(bool) 会带一个 checked 参数；这里必须用 lambda 吸收掉，
+        # 否则那个 False 会被当成 force=False，用户点「重新探测」反而不重探。
+        self.probe_button.clicked.connect(lambda: self._refresh_capability(force=True))
         self.test_button = QPushButton(i18n.tr("dev_test_device"))
         self.test_button.setObjectName("ghost")
         self.test_button.clicked.connect(self._test_device)
@@ -1393,14 +1395,25 @@ class SettingsPanel(QWidget):
         except Exception:  # noqa: BLE001 - 没有设备时不该让设置页打不开
             return None
 
-    def _refresh_capability(self) -> None:
-        """零出声探测并渲染能力矩阵（设计 §9.1）。"""
+    def _refresh_capability(self, *, force: bool = False) -> None:
+        """零出声探测并渲染能力矩阵（设计 §9.1）。
+
+        ``force=True`` 只在用户点「重新探测」时使用。切模式/换后端**不该**强制
+        重探：能力矩阵是「设备 × 采样率 × 三种模式」的全量结果，与当前选中哪种
+        模式无关；设备表变化则由 ``ProbeCache`` 的指纹自动整表失效。
+
+        为什么这很重要：一次完整探测是 6 档 × 3 模式 × 若干 dtype 共 44 次
+        ``check_output_settings``，在空壳 ASIO 驱动上单次就要 0.2 s，合计约
+        **9.4 秒**。原先这里写死 ``refresh=True``，于是每次切模式、每次打开
+        设置面板都要白等 9 秒 —— 用户看到的是"点一下卡十秒"，属于真实产品缺陷，
+        不只是测试慢。
+        """
         device = self._capability_device()
         if device is None:
             self._set_capability_hint(i18n.tr("dev_no_output_device"))
             return
         try:
-            capability = player_devices.probe_cache().get(device, refresh=True)
+            capability = player_devices.probe_cache().get(device, refresh=force)
         except Exception as exc:  # noqa: BLE001
             self._set_capability_hint(str(exc))
             return
