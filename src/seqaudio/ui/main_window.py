@@ -56,6 +56,14 @@ from ..core.config import PresetStore, Settings
 from ..core.logging_setup import add_listener, remove_listener
 from ..core.model import Tags, Track, TrackStatus
 from ..core.playlists import PlaylistStore
+from ..core.task_store import (
+    ITEM_FAILED,
+    ITEM_PENDING,
+    TaskRecord,
+    TaskStore,
+    apply_statuses,
+    refresh_staleness,
+)
 from ..pipeline.processor import BatchOptions
 from . import fonts, i18n, theme
 from .backdrop import BackdropWidget
@@ -217,6 +225,10 @@ class MainWindow(QMainWindow):
             app.setFont(fonts.ui_font(13))
         self.presets = PresetStore()
         self.playlists = PlaylistStore()
+        #: 启动时要续跑的任务；扫描完成后才应用它（那时列表里才有对应行）。
+        #: 不能在这里直接载入：Track 要由 ScanWorker 在工作线程里建，主线程
+        #: 只负责把路径递进去。留成 None 也意味着"本次没有待续跑任务"。
+        self._resume_record: Optional[TaskRecord] = None
         self.worker: Optional[ProcessorWorker] = None
         self.scan_worker: Optional[ScanWorker] = None
         self.revert_scan_worker: Optional[ScanWorker] = None
@@ -2607,6 +2619,87 @@ class MainWindow(QMainWindow):
             self.settings.last_folder = folder
             self._start_scan([Path(folder)])
 
+    def resume_unfinished_task(self) -> None:
+        """启动时检查未完成任务，征得同意后只续跑 pending/failed 的曲目。
+
+        为什么放在启动而不是「打开某个菜单才查」：中断（关窗/断电/强杀）之后
+        用户重开软件的第一诉求就是「接着刚才的做」，藏在菜单里等于没做。
+
+        为什么只提示最近一个任务（``records[0]``）：多个未完成任务同时弹窗会
+        变成连环对话框，用户只会乱点；按 ``updated_at`` 取最新那个，正好对应
+        「我刚才在做的那个」。
+
+        为什么先 ``refresh_staleness`` 再挑路径：源文件被编辑/删除之后，上一轮
+        的处理结论已不可信。不先刷新的话用户点了「继续」会拿到一堆 FAILED，
+        而这明明是「不该重跑」的情况 —— ``task_resume_empty`` 就是为它准备的。
+
+        为什么不信任 ``refresh_staleness`` 的结果而再查一次 ``exists()``：
+        ``refresh_staleness`` 只改状态、不删项，传给扫描线程的路径必须是真实
+        存在的，否则 ScanWorker 会为每个不存在的路径各产生一条错误行。
+        """
+        store = TaskStore()
+        records = store.unfinished()
+        if not records:
+            # 没有待续跑任务是最常见的启动路径，必须绝对安静：不弹窗、不写日志，
+            # 否则每次开软件都要被一条「没有未完成任务」打扰。
+            return
+        record = records[0]
+        changed = refresh_staleness(record)
+        if changed > 0:
+            # 必须把刷新后的状态落盘，否则下次启动又从磁盘读回原来的 pending，
+            # 于是「没有可继续处理的文件」会每次开机弹一次，永远消不掉 ——
+            # 用户会认为软件坏了。落盘之后 has_pending 变假，该任务自然不再提示。
+            try:
+                store.save(record)
+            except OSError:
+                # 存档目录不可写（只读介质/权限）时降级：仍然按本次判定继续，
+                # 只是下次还会再提示一遍。弹不出来只是体验问题，不该阻断启动。
+                self._append_log("WARNING", f"任务 {record.id} 的续跑状态未能保存")
+        runnable = [
+            Path(item.path)
+            for item in record.items
+            if item.status in (ITEM_PENDING, ITEM_FAILED) and Path(item.path).exists()
+        ]
+        title = i18n.tr("task_resume_title")
+        if not runnable:
+            QMessageBox.information(self, title, i18n.tr("task_resume_empty"))
+            return
+        if changed > 0:
+            # 有文件被判 stale：必须让用户知道它们被跳过了，否则「明明有 10 个
+            # 没跑完，怎么只续了 7 个」会变成一个没人解释得清的疑问。
+            # 只写日志、不改状态栏：这里马上要继续扫描，状态栏得留给扫描进度，
+            # 写「没有可继续的文件」会和「正在扫描」直接矛盾。
+            self._append_log(
+                "INFO", f"续跑任务 {record.id}：{changed} 个文件已改动或已删除，跳过")
+        if not self._confirm_resume(len(runnable)):
+            self._append_log("INFO", f"用户选择稍后处理任务 {record.id}")
+            return
+        self._resume_record = record
+        self._append_log("INFO", f"继续任务 {record.id}：{len(runnable)} 个待处理文件")
+        self._start_scan(runnable)
+
+    def _confirm_resume(self, count: int) -> bool:
+        """弹出「是否继续上次任务」对话框，返回用户是否选了「继续」。
+
+        为什么不直接用 ``QMessageBox.question(...)``：那个静态方法只接受标准
+        按钮（Yes/No），按钮上的字就固定成 Qt 自己的语言，``task_resume_continue``
+        与 ``task_resume_later`` 两个词条等于白翻译 —— 界面 8 种语言、唯独对话框
+        按钮是英文，比不翻译更难看。所以这里用实例 + ``addButton`` 自定义文案。
+
+        为什么单独抽成一个方法：``exec()`` 会开嵌套事件循环，离屏测试里调用会
+        一直阻塞。抽出来之后用例只要替换本方法即可，不必去 mock Qt 的静态入口，
+        也不会误伤 ``QMessageBox.information`` 那条分支。
+        """
+        box = QMessageBox(self)
+        box.setWindowTitle(i18n.tr("task_resume_title"))
+        box.setIcon(QMessageBox.Question)
+        box.setText(i18n.tr_format("task_resume_text", n=count))
+        continue_button = box.addButton(
+            i18n.tr("task_resume_continue"), QMessageBox.AcceptRole)
+        box.addButton(i18n.tr("task_resume_later"), QMessageBox.RejectRole)
+        box.exec()
+        return box.clickedButton() is continue_button
+
     def _start_scan(self, paths: list[Path]) -> None:
         """启动扫描线程，把路径展开成 Track 列表。
 
@@ -2666,6 +2759,16 @@ class MainWindow(QMainWindow):
             self.status_hint.setText(i18n.tr_text("没有找到可导入的音频文件"))
             self.brand_bar.set_status("就绪", theme.FG_DIM)
             return
+        # 续跑任务的状态回写必须放在上面的空结果判断**之后**：扫描空结果时
+        # 提前 return，若把这段提到前面，``_resume_record`` 就会残留下来，
+        # 下一次普通导入会莫名其妙地套用上一次任务的 done/failed 状态。
+        if self._resume_record is not None:
+            record, self._resume_record = self._resume_record, None
+            apply_statuses(record, tracks)
+            self._append_log(
+                "INFO",
+                f"已恢复任务 {record.id}，跳过 {record.done_count} 个已完成项",
+            )
         incoming = {str(t.path).lower() for t in tracks}
         # 旧版本把 SACD ISO 记成「不支持/失败」的一行；重新导入时若只按路径去重，
         # 12 个新分轨会被全部当成重复丢掉，列表里只剩旧失败行。

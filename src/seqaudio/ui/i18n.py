@@ -783,6 +783,48 @@ for _row in _DEDUP_ROWS:
     _TRANSLATIONS[_row[0]] = dict(zip(LOCALE_NAMES, _row[1:]))
 
 
+# ---------------------------------------------------------------- 任务续跑（v1.9 P0-3）
+# 为什么这一组用元组登记而不是直接写进 _TRANSLATIONS 字典：8 种语言 × 5 条
+# 手写字典字面量很容易漏一种，而漏了不会报错 —— 运行时静默回落到简体中文，
+# 只有对应语言的用户才会发现。元组 + zip(LOCALE_NAMES) 强制每条都写满 8 格，
+# 少写一格就是 ValueError/错位，写的时候就炸，不留给运行时。
+_TASK_ROWS = (
+    # 标题不用「恢复任务」而用「未完成的任务」：后者是状态描述，用户看到就明白
+    # 发生了什么；前者像功能名，反倒要多想一步。
+    ("task_resume_title",
+     "未完成的任务", "未完成的任務", "Unfinished task", "未完了のタスク",
+     "미완료 작업", "Незавершённая задача", "Tâche inachevée",
+     "Unvollständige Aufgabe"),
+    # 文案里点明「文件数」而不是「任务数」：用户感知的是歌/文件，不是任务这个抽象体
+    ("task_resume_text",
+     "上次有 {n} 个文件未处理完，是否继续？", "上次有 {n} 個檔案未處理完，是否繼續？",
+     "{n} files from the last run were not finished. Continue?",
+     "前回 {n} 個のファイルが未処理です。続行しますか？",
+     "지난번에 {n}개 파일이 남았습니다. 계속할까요?",
+     "С прошлого запуска осталось файлов: {n}. Продолжить?",
+     "{n} fichiers n’ont pas été traités lors de la dernière exécution. Continuer ?",
+     "Beim letzten Lauf blieben {n} Dateien offen. Fortsetzen?"),
+    ("task_resume_continue", "继续", "繼續", "Continue", "続行", "계속",
+     "Продолжить", "Continuer", "Fortsetzen"),
+    ("task_resume_later", "稍后", "稍後", "Later", "あとで", "나중에",
+     "Позже", "Plus tard", "Später"),
+    # 这条文案承担解释职责：用户点「继续」却什么都没跑时必须知道原因，
+    # 否则会以为功能坏了。「已改动或已删除」直接对应 stale 的两个来源。
+    ("task_resume_empty",
+     "没有可继续处理的文件（源文件已改动或已删除）",
+     "沒有可繼續處理的檔案（原始檔案已變更或刪除）",
+     "Nothing to resume — the source files have changed or been deleted",
+     "続行できるファイルがありません（元ファイルが変更または削除されています）",
+     "계속할 파일이 없습니다(원본이 변경되었거나 삭제됨)",
+     "Нечего продолжать — исходные файлы изменены или удалены",
+     "Rien à reprendre — les fichiers sources ont été modifiés ou supprimés",
+     "Nichts fortzusetzen — die Quelldateien wurden geändert oder gelöscht"),
+)
+
+for _row in _TASK_ROWS:
+    _TRANSLATIONS[_row[0]] = dict(zip(LOCALE_NAMES, _row[1:]))
+
+
 
 # ---------------------------------------------------------------- 接口
 

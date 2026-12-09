@@ -714,4 +714,10 @@ def main(argv: list[str] | None = None) -> int:
 
     window = MainWindow(settings)
     window.show()
+    # 排到事件循环里再弹：此刻窗口刚 show，直接 exec() 一个 QMessageBox 会在
+    # 主窗口完成首帧布局之前抢走焦点 —— 离屏/远程会话下表现成对话框跑到窗口
+    # 后面的观感。singleShot(0) 让它排在首帧之后，用户先看到窗口再看到询问。
+    from PySide6.QtCore import QTimer
+
+    QTimer.singleShot(0, window.resume_unfinished_task)
     return app.exec()
