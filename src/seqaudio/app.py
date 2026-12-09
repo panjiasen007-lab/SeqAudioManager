@@ -80,6 +80,18 @@ def _install_excepthook(app: QApplication) -> None:
     """未捕获异常不静默退出，弹窗告知并写日志。"""
 
     def hook(exc_type, exc_value, exc_tb):
+        """未捕获异常的总出口：写日志 + 弹一次说明框。
+
+        闭包而非模块级函数，是为了能捕获到 ``app.py`` 里的 ``log`` 与导入进来的
+        ``QMessageBox`` —— 这个钩子在最坏情况下运行（进程即将不可用），
+        任何新导入都可能再次失败。
+
+        ``KeyboardInterrupt`` 直接交还默认钩子：Ctrl+C 是用户主动中断开发中的
+        进程，弹一个「程序遇到问题」的窗口只会挡住终端。
+
+        弹窗本身也包在 try 里：Qt 已经销毁时（退出过程中抛异常）``QMessageBox``
+        会再抛一次，那会把原始异常吞掉，日志里只剩一条无关的错。
+        """
         if issubclass(exc_type, KeyboardInterrupt):
             sys.__excepthook__(exc_type, exc_value, exc_tb)
             return
@@ -105,6 +117,15 @@ def _install_excepthook(app: QApplication) -> None:
 def create_app(argv: list[str] | None = None) -> QApplication:
     # 复用已存在的实例：Qt 同一进程只允许一个 QApplication，
     # 测试与嵌入式调用常常已经建好了实例
+    """创建（或复用）QApplication 并设好全局身份与样式。
+
+    复用已有实例：Qt 一个进程只允许一个 QApplication，测试与嵌入式调用
+    常常已经建好了。写 ``QApplication.instance() or QApplication(...)``
+    而不是无脑新建，才不会在测试里直接崩。
+
+    ``setStyle("Fusion")`` 不能省：Windows 原生样式用自己的绘制逻辑，
+    会把 QSS 的圆角、配色、内边距全部覆盖掉，界面立刻退回系统默认长相。
+    """
     app = QApplication.instance() or QApplication(argv if argv is not None else sys.argv)
     app.setApplicationName(APP_NAME)
     app.setApplicationVersion(__version__)
@@ -380,6 +401,79 @@ def _selftest_scan(target: str) -> int:
     return 0
 
 
+def _selftest_dedup(target: str) -> int:
+    """`--selftest-dedup <目录>`：在**冻结环境**里跑一遍去重全链路。
+
+    为什么需要单独的入口
+    --------------------
+    源码环境里 ``pytest tests/test_dedup.py`` 能过，并不代表打包后的 exe 能跑：
+    去重的 D2 档要 ``numpy`` 的 STFT（``numpy.fft._pocketfft``）和**包内**的
+    ffmpeg 子进程，两者都可能在 PyInstaller 收包时漏掉。漏了的症状不是崩溃，
+    而是 ``fingerprint()`` 静默返回 ``None``，用户看到「所有歌都不一样」。
+    单元测试跑在源码环境，抓不到这类问题，只有让 exe 自己算一次才算数。
+
+    因此这里刻意走**和 UI 完全相同**的入口：``find_dedup_groups`` +
+    ``DedupOptions.from_settings``，而不是自己拼参数。落盘结果含每组档位、
+    成员、保留项与 ffmpeg 实际路径，便于人工核对。
+    """
+    import json
+    import tempfile
+
+    from .core.config import Settings
+    from .core.dedup import DedupOptions, find_dedup_groups
+    from .core.probe import scan_folder
+
+    report: dict = {"input": target}
+    folder = Path(target)
+    if not folder.is_dir():
+        report["error"] = f"目录不存在：{target}"
+        out = Path(tempfile.gettempdir()) / "seqaudio_selftest_dedup.json"
+        out.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+        return 0
+
+    tracks = scan_folder(folder)
+    options = DedupOptions.from_settings(Settings())
+    report["tracks"] = len(tracks)
+    report["ffmpeg"] = options.ffmpeg
+    report["threshold"] = options.threshold
+
+    result = find_dedup_groups(tracks, options)
+    report["ffmpeg_missing"] = result.ffmpeg_missing
+    report["unreadable"] = result.unreadable
+    report["elapsed"] = round(result.elapsed, 3)
+    report["groups"] = [
+        {
+            "gid": group.gid,
+            "tier": group.tier,
+            "mixed": group.mixed,
+            "reclaimable": group.reclaimable_bytes,
+            "keep": group.keep_item.path.name if group.keep_item else None,
+            "items": [
+                {
+                    "tier": item.tier,
+                    "confidence": round(item.confidence, 4),
+                    "name": item.path.name,
+                    "keep": bool(item.keep),
+                    "fp_empty": item.fingerprint is None
+                    or item.fingerprint.is_empty(),
+                }
+                for item in group.items
+            ],
+        }
+        for group in result.groups
+    ]
+    # 明确写出指纹是否真的算出来了 —— 这是冻结环境最容易静默失败的一步
+    report["fingerprints_ok"] = any(
+        item.fingerprint is not None and not item.fingerprint.is_empty()
+        for group in result.groups
+        for item in group.items
+    )
+
+    out = Path(tempfile.gettempdir()) / "seqaudio_selftest_dedup.json"
+    out.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+    return 0
+
+
 def _uninstall_flow(silent: bool = False, keep_data: bool = True) -> int:
     """`--uninstall`：由「应用和功能」或开始菜单调用。
 
@@ -461,6 +555,62 @@ def _uninstall_flow(silent: bool = False, keep_data: bool = True) -> int:
 #: 这里把"两个程序实例"这条路也堵死）。
 _SINGLE_INSTANCE_PORT = 43157
 
+#: 允许使用无头自检路由的环境变量开关。
+#:
+#: 为什么需要这道闸
+#: ---------------
+#: ``--selftest-file <路径>`` / ``--selftest-scan <路径>`` / ``--selftest-dedup <目录>``
+#: / ``--audio-smoke <文件>`` 都是发版验收工具：它们接受**任意路径**、读文件、
+#: 在临时目录写结果、``--audio-smoke`` 还会真的打开音频设备出声。
+#: 发布版是带 GUI 的 exe，谁能双击运行它，谁就能用这些参数让程序去读任意目录、
+#: 探测任意文件、占用声卡 —— 与「播放器」该有的能力边界不符。
+#:
+#: 因此加一道闸：**冻结环境（打包后）必须显式设置该环境变量**才放行；
+#: 源码环境（含 CI 直接跑 .py）不设限，开发与测试照旧。
+#: 发版脚本与 ``tools/check_installer.py`` 在自己的进程里 preset 这个变量即可。
+_UNSAFE_ROUTES_ENV = "SEQAUDIO_ALLOW_SELFTEST"
+
+#: 走那道路由的参数（按出现顺序匹配）
+_HEADLESS_ROUTES = (
+    "--selftest",
+    "--selftest-file",
+    "--selftest-scan",
+    "--selftest-dedup",
+    "--audio-smoke",
+)
+
+
+def _frozen() -> bool:
+    """当前是否运行在打包后的冻结环境里。"""
+    return bool(getattr(sys, "frozen", False) or "__compiled__" in globals())
+
+
+def _headless_allowed() -> bool:
+    """无头自检路由是否放行。
+
+    源码环境放行；冻结环境必须显式声明（见 :data:`_UNSAFE_ROUTES_ENV`）。
+    """
+    if not _frozen():
+        return True
+    return str(os.environ.get(_UNSAFE_ROUTES_ENV, "")).strip().lower() in _ASIO_OFF_TEXT
+
+
+def _pick_target(args: list[str], flag: str) -> str:
+    """取出 ``--flag <路径>`` 里的路径；缺失或为空返回空串。
+
+    旧写法 ``args[index + 1]`` 在 ``--flag`` 是最后一个参数时会抛 IndexError，
+    在 ``--flag --other`` 时会把下一个开关当成路径（于是去扫一个叫
+    ``--other`` 的目录，报一句莫名其妙的"目录不存在"）。
+    """
+    try:
+        index = args.index(flag)
+    except ValueError:
+        return ""
+    if index + 1 >= len(args):
+        return ""
+    candidate = args[index + 1]
+    return "" if str(candidate).startswith("--") else candidate
+
 
 def _acquire_single_instance():
     """绑定本机回环端口做单实例锁；拿不到说明已有实例在跑，返回 None。"""
@@ -480,12 +630,26 @@ def _acquire_single_instance():
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = argv if argv is not None else sys.argv
+    """进程入口：分发无头路由或启动 GUI。
+
+    无头路由（自检 / 冒烟）**先过闸**：冻结环境未声明
+    :data:`_UNSAFE_ROUTES_ENV` 时直接拒绝，详见 :func:`_headless_allowed`。
+    """
+    args = list(argv if argv is not None else sys.argv)
+
+    if any(flag in args for flag in _HEADLESS_ROUTES) and not _headless_allowed():
+        # 不弹窗、不走 GUI：这段可能在无桌面的自动化里跑，弹窗会卡死
+        print(
+            f"无头自检路由已禁用。发布版如需使用，请设置环境变量 "
+            f"{_UNSAFE_ROUTES_ENV}=1 后重试。",
+            file=sys.stderr,
+        )
+        return 2
+
     if "--selftest" in args:
         return _selftest()
     if "--audio-smoke" in args:
-        index = args.index("--audio-smoke")
-        target = args[index + 1] if index + 1 < len(args) else ""
+        target = _pick_target(args, "--audio-smoke")
         # 可选的 --mode=shared|exclusive|exclusive_strict（T06 独占冒烟）
         mode = ""
         for token in args:
@@ -498,13 +662,11 @@ def main(argv: list[str] | None = None) -> int:
                 device = token.split("=", 1)[1].strip()
         return _audio_smoke(target, mode=mode, device=device)
     if "--selftest-file" in args:
-        index = args.index("--selftest-file")
-        target = args[index + 1] if index + 1 < len(args) else ""
-        return _selftest_file(target)
+        return _selftest_file(_pick_target(args, "--selftest-file"))
     if "--selftest-scan" in args:
-        index = args.index("--selftest-scan")
-        target = args[index + 1] if index + 1 < len(args) else ""
-        return _selftest_scan(target)
+        return _selftest_scan(_pick_target(args, "--selftest-scan"))
+    if "--selftest-dedup" in args:
+        return _selftest_dedup(_pick_target(args, "--selftest-dedup"))
     if "--uninstall" in args:
         setup_logging()
         return _uninstall_flow(
