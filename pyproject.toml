@@ -1,6 +1,6 @@
 [project]
 name = "seqaudio-manager"
-version = "1.8.3"
+version = "1.9.0"
 description = "音序管家 — 本地音乐元数据批量处理与真假无损鉴定"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -26,6 +26,33 @@ dependencies = [
 
 [project.optional-dependencies]
 build = ["pyinstaller>=6.0", "py7zr>=0.21", "pillow>=10", "scipy>=1.11"]
+# 测试期工具（不进 EXE）：timeout 防单条用例挂死拖垮整轮；xdist 用于纯逻辑
+# 分片并行。GUI 用例共享一个 QApplication 且会抢占音频设备，**不要**对它们并行。
+test = ["pytest>=8.0", "pytest-timeout>=2.3", "pytest-xdist>=3.5"]
+
+[tool.pytest.ini_options]
+# 只扫 tests，避免误收集 build/ 下 PyInstaller 生成的副本。
+testpaths = ["tests"]
+# 离屏平台插件：GUI 用例在无桌面会话（CI、远程 shell）也能跑，且不抢焦点。
+# 写在这里而不是各测试文件顶部，是因为源码在 import 阶段就可能建 QApplication，
+# 到那时再设 QT_QPA_PLATFORM 已经晚了。
+env = ["QT_QPA_PLATFORM=offscreen"]
+# 单条用例硬上限。本项目最慢的合法用例约 41 s（真实探测空壳 ASIO 驱动，
+# 每条都要等一次设备超时），120 s 留了近 3 倍余量；再往上放宽只会让「真挂死」
+# 更难被识别 —— 这个上限的用途是「把挂死变成一条明确的失败」，不是兜住慢用例。
+timeout = 120
+# 用 thread 而不是 signal：本项目用例大量跑在 Qt 事件循环里（Python 主线程被
+# ``processEvents`` 占着），signal 方式的超时在 Windows 上不会被打断，形同虚设。
+timeout_method = "thread"
+# GUI 用例会打印大量 Qt 属性解析告警，逐条收集毫无价值且会撑爆内存。
+filterwarnings = ["ignore::DeprecationWarning", "ignore::UserWarning"]
+# 显式注册：项目暂无打标，但新增分层用例（如只跑 GUI 冒烟）时会用到；
+# 提前声明可让 --strict-markers 不至于把新用例直接判红。
+markers = [
+    "slow: 单条耗时超过 5 秒的用例（真实设备探测、音频合成等）",
+    "gui: 需要 QApplication 实例的用例（离屏运行，不可与音频类并行）",
+    "network: 会访问外部服务的用例（当前全部打桩，留作标记）",
+]
 
 [tool.setuptools.packages.find]
 where = ["src"]

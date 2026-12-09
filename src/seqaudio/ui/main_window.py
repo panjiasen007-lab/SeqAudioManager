@@ -2386,6 +2386,27 @@ class MainWindow(QMainWindow):
         if app is not None:
             app.installEventFilter(self)
 
+    def detach_global_event_filter(self) -> None:
+        """把本窗口从 QApplication 的事件过滤器链上摘下来。
+
+        为什么必须显式摘：``__init__`` 为空格键播放调了
+        ``app.installEventFilter(self)``，而 ``QApplication`` 是全进程单例，
+        它持有的是强引用。窗口被销毁（``deleteLater`` 或 Python 侧引用归零）后，
+        Qt 不会自动把过滤器从应用对象上摘掉 —— 之后每个事件仍会进
+        ``eventFilter``，里面访问 ``self.table.viewport()`` 就踩到已释放的
+        C++ 对象，表现是 Qt 内部死循环或段错误（faulthandler 栈正停在
+        ``eventFilter``，伴随 ``invalid frame``）。
+
+        重复调用安全：``removeEventFilter`` 对未注册对象是空操作。
+        """
+        app = QApplication.instance()
+        if app is not None:
+            try:
+                app.removeEventFilter(self)
+            except RuntimeError:
+                # C++ 侧对象已先行释放时 PySide6 会抛，此时过滤器随对象一起没了
+                pass
+
     def show_lyrics_tab(self) -> None:
         """聚焦底部歌词栏（Ctrl+L；歌词已并入底部三栏）。"""
         self.player_lyrics.setVisible(True)
@@ -5186,6 +5207,9 @@ class MainWindow(QMainWindow):
         if getattr(self, "mini_player", None) is not None:
             self.mini_player.hide()
         remove_listener(self._log_listener)
+        # 必须最后摘过滤器：上面几步（存会话、关引擎、停定时器）仍会有事件
+        # 经过 eventFilter，提前摘掉会让退出过程本身少掉视口重排的自愈机会。
+        self.detach_global_event_filter()
 
     def _save_playback_session(self) -> None:
         """退出：写会话 → 关引擎（先关流再退，避免 PortAudio 卸载噪音）。"""

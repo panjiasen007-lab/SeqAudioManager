@@ -36,7 +36,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from PySide6.QtCore import QEventLoop, QTimer  # noqa: E402
+from PySide6.QtCore import QEvent, QEventLoop, QTimer  # noqa: E402
 from PySide6.QtWidgets import QApplication, QFrame, QSplitter, QWidget  # noqa: E402
 
 from seqaudio.core.config import Settings  # noqa: E402
@@ -141,6 +141,27 @@ class AdaptiveLayoutIndependentTest(unittest.TestCase):
         try:
             cls.window.hide()
         finally:
+            # shutdown 桥接才会关掉引擎输出流、摘掉 devices 层的「正在播放」钩子；
+            # 漏了会留下开着的设备流，让后续播放类用例 -9985 设备占用。
+            try:
+                cls.window.player_bridge.shutdown()
+            except Exception:  # noqa: BLE001
+                pass
+            # 窗口必须销毁而不只是隐藏：主窗口往 QApplication 上装了 eventFilter，
+            # 存活窗口越多事件路径越多，累积到一定数量会让事件分发进 Qt 内部死循环。
+            # DeferredDelete 不属于 posted event 的默认类型，必须显式派发。
+            # 先摘应用级过滤器再销毁：QApplication 持有强引用，不摘的话
+            # 窗口销毁后过滤器仍会收到事件，eventFilter 访问已释放的表格视口 → 段错误。
+            try:
+                cls.window.detach_global_event_filter()
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                cls.window.deleteLater()
+                cls.app.sendPostedEvents(None, QEvent.DeferredDelete)
+                cls.app.processEvents()
+            except Exception:  # noqa: BLE001 - 清理失败不该污染用例结果
+                pass
             cls._writable.stop()
 
     def setUp(self) -> None:
@@ -500,6 +521,26 @@ class SelectionEntriesStillWiredTest(unittest.TestCase):
         try:
             cls.window.hide()
         finally:
+            # 同 AdaptiveLayoutIndependentTest：shutdown 桥接释放设备流，
+            # 否则后续播放类用例会 -9985 设备占用。
+            try:
+                cls.window.player_bridge.shutdown()
+            except Exception:  # noqa: BLE001
+                pass
+            # 只 hide 会让窗口留在进程里，累积成 Qt 事件分发死循环；
+            # DeferredDelete 必须显式派发。
+            # 先摘应用级过滤器再销毁：QApplication 持有强引用，不摘的话
+            # 窗口销毁后过滤器仍会收到事件，eventFilter 访问已释放的表格视口 → 段错误。
+            try:
+                cls.window.detach_global_event_filter()
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                cls.window.deleteLater()
+                cls.app.sendPostedEvents(None, QEvent.DeferredDelete)
+                cls.app.processEvents()
+            except Exception:  # noqa: BLE001
+                pass
             for patcher in cls.mocks.values():
                 patcher.stop()
             cls._writable.stop()

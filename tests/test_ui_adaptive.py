@@ -26,7 +26,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from PySide6.QtCore import QEventLoop, QTimer  # noqa: E402
+from PySide6.QtCore import QEvent, QEventLoop, QTimer  # noqa: E402
 from PySide6.QtWidgets import QApplication, QFrame  # noqa: E402
 
 from seqaudio.core.config import Settings  # noqa: E402
@@ -94,7 +94,25 @@ class AdaptiveLayoutTest(unittest.TestCase):
             from PySide6.QtGui import QCloseEvent
 
             cls.window.closeEvent(QCloseEvent())
+        # 必须显式 shutdown 桥接：它负责关掉引擎的输出流、摘掉 devices 层的
+        # 「正在播放」钩子。漏掉这一步会留下一条开着的设备流，后面的播放类
+        # 用例就会 -9985 设备占用（典型症状：单独跑全过、合并跑必红）。
+        try:
+            cls.window.player_bridge.shutdown()
+        except Exception:  # noqa: BLE001 - 收尾失败不该让用例结果变红
+            pass
+        # 只 hide() 会把窗口留在进程里，反复构造会累积成 Qt 事件分发的死循环；
+        # DeferredDelete 必须显式派发，否则 deleteLater 只是排了队。
+        # 先摘应用级过滤器再销毁：QApplication 持有强引用，不摘的话窗口销毁后
+        # 过滤器仍会收到事件，eventFilter 访问已释放的表格视口 → 段错误。
+        try:
+            cls.window.detach_global_event_filter()
+        except Exception:  # noqa: BLE001
+            pass
         cls.window.hide()
+        cls.window.deleteLater()
+        cls.app.sendPostedEvents(None, QEvent.DeferredDelete)
+        cls.app.processEvents()
 
     def setUp(self) -> None:
         self.window.resize(1420, 880)

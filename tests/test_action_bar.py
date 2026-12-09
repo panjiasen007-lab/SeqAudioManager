@@ -27,6 +27,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
+from PySide6.QtCore import QEvent  # noqa: E402
 from PySide6.QtWidgets import QApplication, QFrame, QLabel  # noqa: E402
 
 from seqaudio.core.config import Settings  # noqa: E402
@@ -86,7 +87,27 @@ class ActionBarTest(unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls) -> None:
+        # 必须显式 shutdown 桥接：它负责关掉引擎输出流、摘掉 devices 层的
+        # 「正在播放」钩子。漏了会留下一条开着的设备流，导致后续播放类用例
+        # -9985 设备占用（症状是「单独跑过、一起跑失败」）。
+        try:
+            cls.window.player_bridge.shutdown()
+        except Exception:  # noqa: BLE001 - 收尾失败不该让用例结果变红
+            pass
+        # 只 hide() 会把窗口留在进程里：主窗口往 QApplication 上装了 eventFilter，
+        # 每多一个存活窗口就多一条事件路径，反复构造累积到一定数量会让事件分发
+        # 进入 Qt 内部死循环（症状是别的文件静默挂死，与本文件毫无关联）。
+        # DeferredDelete 不属于 posted event 的默认类型，必须显式派发。
+        # 先摘应用级过滤器再销毁：QApplication 持有强引用，不摘的话窗口销毁后
+        # 过滤器仍会收到事件，eventFilter 访问已释放的表格视口 → 段错误。
+        try:
+            cls.window.detach_global_event_filter()
+        except Exception:  # noqa: BLE001
+            pass
         cls.window.hide()
+        cls.window.deleteLater()
+        cls.app.sendPostedEvents(None, QEvent.DeferredDelete)
+        cls.app.processEvents()
 
     def setUp(self) -> None:
         self.window.apply_language("zh_CN")

@@ -758,13 +758,20 @@ class TestFoundation(unittest.TestCase):
         self.assertEqual(out[-1], "False", "player 包不得 import PySide6")
 
     def test_package_versions_agree(self) -> None:
+        """四处版本号一致。
+
+        期望值取包内 ``__version__`` 而不是写死字面量：写死的话每次升版都要
+        改测试，改的时候很容易顺手把「三处一致」降级成「三处都写成了新号」，
+        断言就退化成自我循环。以包内版本为基准，守的才是「不漂移」。
+        """
         import seqaudio
 
-        self.assertEqual(seqaudio.__version__, "1.8.3")
+        expected = seqaudio.__version__
         pyproject = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
-        self.assertIn('version = "1.8.3"', pyproject)
+        self.assertIn(f'version = "{expected}"', pyproject)
         meta = (ROOT / "installer" / "_meta.py").read_text(encoding="utf-8")
-        self.assertIn('VERSION = "1.8.3"', meta)
+        self.assertIn(f'VERSION = "{expected}"', meta)
+        self.assertIn(f"PAYLOAD = \"音序管家-v{expected}-x86-x64.7z\"", meta)
 
     def test_t03_exports_resolve(self) -> None:
         """T03 落地后，包出口的惰性名字必须都能取到（且仍然不碰 Qt）。"""

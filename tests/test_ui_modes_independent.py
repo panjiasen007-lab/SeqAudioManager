@@ -214,6 +214,25 @@ class BaseWindowTest(unittest.TestCase):
             self.window.hide()
         except Exception:  # noqa: BLE001
             pass
+        # 必须真正销毁窗口，不能只 hide()：主窗口把 eventFilter 装在
+        # QApplication 上（视口重排 + 空格键播放），Qt 会为每个存活窗口保留
+        # 事件路径。反复构造而不销毁时，累积到一定数量后事件分发会进入 Qt
+        # 内部死循环 —— faulthandler 抓到的栈正是 main_window 的 eventFilter
+        # 伴随 ``invalid frame``，症状是整份文件跑到最后一条时静默挂死。
+        #
+        # 顺序不能反：先摘应用级过滤器再销毁。QApplication 是单例、持强引用，
+        # 不摘的话过滤器会在窗口销毁后继续收到事件，eventFilter 里访问
+        # ``self.table.viewport()`` 就踩到已释放对象 —— 这正是段错误的来源。
+        try:
+            self.window.detach_global_event_filter()
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            self.window.deleteLater()
+        except Exception:  # noqa: BLE001
+            pass
+        self.window = None
+        self.app.sendPostedEvents(None, QEvent.DeferredDelete)
         self.app.processEvents()
 
     def _enqueue_two(self) -> None:

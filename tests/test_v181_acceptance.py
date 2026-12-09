@@ -1053,9 +1053,38 @@ class TestRealWindowIntegration(_TmpDir):
 
         self.app = QApplication.instance() or QApplication([])
         self.window = MainWindow(Settings(offline_mode=True, online_enabled=False))
-        self.addCleanup(self.window.close)
-        self.addCleanup(self.window.deleteLater)
+        # addCleanup 是后进先出：deleteLater 必须先于 close 注册，才会在
+        # close 之后执行，否则先注册的 close 会先跑、把窗口关成「已隐藏但没销毁」。
+        self.addCleanup(self._dispose_window)
         self._real_bridge = self.window.player_bridge
+
+    def _dispose_window(self) -> None:
+        """真正销毁本用例构造的窗口。
+
+        只 ``deleteLater`` 不够：它只是排进队列，事件循环不转就不会执行，
+        于是窗口在整个用例类期间都活着。主窗口把 eventFilter 装在
+        QApplication 上，存活窗口累积会让事件分发进入 Qt 内部死循环 ——
+        表现是**别的**用例无端挂死，根因却在 GUI 集成用例里。
+        ``DeferredDelete`` 不属于 posted event 的默认类型，必须显式派发。
+        """
+        from PySide6.QtCore import QEvent
+
+        try:
+            self.window.close()
+        except Exception:  # noqa: BLE001 - 收尾失败不该让用例结果变红
+            pass
+        # 先摘应用级过滤器再销毁，否则窗口销毁后过滤器仍会收到事件并访问
+        # 已释放的表格视口（QApplication 持有强引用）。
+        try:
+            self.window.detach_global_event_filter()
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            self.window.deleteLater()
+            self.app.sendPostedEvents(None, QEvent.DeferredDelete)
+            self.app.processEvents()
+        except Exception:  # noqa: BLE001
+            pass
 
     # ------------------------------------------------------------ 替身
 

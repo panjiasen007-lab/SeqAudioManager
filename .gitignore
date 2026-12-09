@@ -30,6 +30,11 @@ config.local.json
 # ---- 测试临时文件 ----
 tests/_tmp/
 assets/_tmp/
+# 排查用的临时探针、日志与 pytest 输出（不属于交付物）
+/tmp/
+.dbg.log
+.run_ind.log
+*.probe.py
 
 # ---- IDE / OS ----
 .idea/

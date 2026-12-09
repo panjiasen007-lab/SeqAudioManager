@@ -12,7 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import Qt  # noqa: E402
+from PySide6.QtCore import QEvent, Qt  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
 from seqaudio.core.playlists import PlaylistStore  # noqa: E402
@@ -112,8 +112,27 @@ class TestRestoreLastPlaylist(unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls) -> None:
+        # shutdown 桥接释放引擎输出流并摘掉 devices 层的「正在播放」钩子；
+        # 漏了会留下开着的设备流，让后续播放类用例 -9985 设备占用。
+        try:
+            cls.window.player_bridge.shutdown()
+        except Exception:  # noqa: BLE001 - 收尾失败不该让用例结果变红
+            pass
+        # 窗口必须销毁而不只是隐藏：主窗口往 QApplication 装了 eventFilter，
+        # 只 hide 会让它继续参与事件分发，累积到一定数量后整轮测试会静默挂死。
+        # DeferredDelete 不属于 posted event 的默认类型，必须显式派发。
+        # 先摘应用级过滤器再销毁：QApplication 持有强引用，不摘的话窗口销毁后
+        # 过滤器仍会收到事件，eventFilter 访问已释放的表格视口 → 段错误。
+        try:
+            cls.window.detach_global_event_filter()
+        except Exception:  # noqa: BLE001
+            pass
         cls.window.hide()
         cls.window.deleteLater()
+        app = QApplication.instance()
+        if app is not None:
+            app.sendPostedEvents(None, QEvent.DeferredDelete)
+            app.processEvents()
 
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory(prefix="seq_plrestore_")

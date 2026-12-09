@@ -5,7 +5,7 @@
 2. 字体恰好 8 款，资产一一对应，被删 id 回退不崩。
 3. 预览 label 零残留，SettingsPanel 构建正常。
 4. 迷你条转盘：存在、播放旋转、暂停缓停、hideEvent 停表。
-5. 版本号三处一致。
+5. 版本号五处一致（pyproject / 包内 / 安装器 meta 两项 / 鸿蒙 AppScope 两项）。
 6. devices.py 依赖方向：不 import UI / 引擎。
 
 运行：``PYTHONPATH=src python -m pytest tests/test_v182_qa.py -q``
@@ -422,9 +422,43 @@ class QaSpinCover(unittest.TestCase):
 # ---------------------------------------------------------------- 5. 版本
 
 
+def _harmony_app_scope() -> dict[str, str]:
+    """读出 ``harmony/AppScope/app.json5`` 的 versionName / versionCode。
+
+    为什么不用 json5 库：这份文件目前是纯 JSON。但鸿蒙工程允许注释与尾逗号，
+    一旦有人加了注释，``json.loads`` 就会整体抛错、把「版本漂移」误报成
+    「解析失败」。这里只按 key 精确抓两个标量，不引入新依赖也不会被注释绊倒。
+    """
+    text = (ROOT / "harmony" / "AppScope" / "app.json5").read_text(encoding="utf-8")
+    found: dict[str, str] = {}
+    for key in ("versionName", "versionCode"):
+        match = re.search(rf'"{key}"\s*:\s*"?([^",\s}}]+)"?', text)
+        if match is not None:
+            found[key] = match.group(1)
+    return found
+
+
+def _harmony_version_code(version: str) -> int:
+    """``1.9.0`` → ``1009000``：鸿蒙 versionCode 的整数编码规则。
+
+    口径由历史发布值反推并锁死：1.8.2 发布时用的就是 ``1008002``，
+    即 ``major*1_000_000 + minor*1_000 + patch``。这条规则一旦被改动，
+    已装设备上的「可升级」判定就会失效（新包 versionCode 不比旧包大），
+    所以把它写成可验证的公式而不是一个魔数。
+    """
+    major, minor, patch = (int(part) for part in version.split("."))
+    return major * 1_000_000 + minor * 1_000 + patch
+
+
 class QaVersion182(unittest.TestCase):
     def test_three_places_agree(self) -> None:
-        """三处版本号一致（期望值取包内 ``__version__``，守的是不漂移）。"""
+        """五处版本号一致（期望值取包内 ``__version__``，守的是不漂移）。
+
+        为什么从「三处」扩到「五处」：v1.8.2 的鸿蒙 ``app.json5`` 一直停在
+        1.8.2/1008002，而 Windows 侧已到 1.8.3 —— 三处校验覆盖不到它，
+        漂移就这样跨了两个版本没被发现。鸿蒙工程是独立构建入口，
+        必须和 Python 侧同一个版本号，否则两端「同版本」的发布承诺是假的。
+        """
         import seqaudio
 
         spec = importlib.util.spec_from_file_location(
@@ -434,11 +468,30 @@ class QaVersion182(unittest.TestCase):
         spec.loader.exec_module(meta)
         with open(ROOT / "pyproject.toml", "rb") as handle:
             pyproject = tomllib.load(handle)
+        harmony = _harmony_app_scope()
 
         expected = seqaudio.__version__
-        self.assertEqual(meta.VERSION, expected)
-        self.assertEqual(meta.PAYLOAD, f"音序管家-v{expected}-x86-x64.7z")
+        # ① Python 包元数据
         self.assertEqual(pyproject["project"]["version"], expected)
+        # ② 包内 __version__（期望值本身，作为基准存在性检查）
+        self.assertTrue(expected)
+        # ③ 安装器 meta（build.py 生成后仍须与包一致）
+        self.assertEqual(meta.VERSION, expected)
+        # ④ 安装器载荷文件名：拆包脚本按这个名字找 7z，写错就是「安装即失败」
+        self.assertEqual(meta.PAYLOAD, f"音序管家-v{expected}-x86-x64.7z")
+        # ⑤ 鸿蒙 AppScope：versionName 直接对应，versionCode 按编码规则换算
+        self.assertEqual(harmony.get("versionName"), expected,
+                         "鸿蒙 versionName 与 Python 侧版本号不一致")
+        self.assertEqual(int(harmony["versionCode"]), _harmony_version_code(expected),
+                         "鸿蒙 versionCode 与 versionName 不匹配，会导致升级判定失效")
+
+    def test_harmony_version_code_rule_matches_shipped_history(self) -> None:
+        """versionCode 编码规则必须能还原已发布值，否则新包会被判「不是升级」。
+
+        1.8.2 是真实发出去的版本，它的 1008002 是这条公式的既成事实样本。
+        """
+        self.assertEqual(_harmony_version_code("1.8.2"), 1008002)
+        self.assertEqual(_harmony_version_code("1.9.0"), 1009000)
 
 
 if __name__ == "__main__":
