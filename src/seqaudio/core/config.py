@@ -136,6 +136,9 @@ class Settings:
     dedup_similarity_threshold: float = 0.92  # D2 判同阈值 [0.80, 0.995]
     dedup_cross_format: bool = True           # False 时 D2 只比较同后缀
     dedup_include_suspect: bool = False       # True 才展示 D4「疑似副本」组
+    # 查重 D0 档（AcoustID 指纹判定同一录音）。默认关：慢（每首 1~3 s）且依赖
+    # 用户自备的 fpcalc + API key，不能替用户做这个决定。
+    dedup_include_acoustid: bool = False
     dedup_keep_rule: str = "quality"          # quality / space / path
 
     # ---- 界面 ----
@@ -349,6 +352,10 @@ class Settings:
         # 开关语义：配置文件里写着 "false" 时不能被 bool("false") 当成真
         self.dedup_cross_format = _clamp_bool(self.dedup_cross_format, True)
         self.dedup_include_suspect = _clamp_bool(self.dedup_include_suspect, False)
+        # 旧配置里没有这个字段：_clamp_bool 对缺失/坏值一律回 False，
+        # 正好是「D0 默认关」的语义，不需要额外迁移分支。
+        self.dedup_include_acoustid = _clamp_bool(
+            getattr(self, "dedup_include_acoustid", False), False)
         if str(self.dedup_keep_rule) not in self.DEDUP_KEEP_RULES:
             self.dedup_keep_rule = "quality"
 

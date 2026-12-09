@@ -1,4 +1,5 @@
-"""一键歌曲去重：四档递进判定（D1 字节哈希 / D2 内容指纹 / D3 标签 / D4 文件名）。
+"""一键歌曲去重：五档递进判定（D0 AcoustID 指纹 / D1 字节哈希 / D2 内容指纹 /
+D3 标签 / D4 文件名）。D0 需用户自备 fpcalc 且显式开启，默认不参与。
 
 为什么单独建一个模块而不是扩展 ``health.find_duplicates()``
 -----------------------------------------------------------
@@ -10,12 +11,14 @@
 因此：``core/health.py`` **一行不改**，这里只 import 它的两个纯函数
 ``_quick_digest`` / ``_normal``。
 
-为什么是四档而不是一个相似度分数
+为什么是分档而不是一个相似度分数
 --------------------------------
-用户要的是「哪些文件其实是同一首歌」，但「同一首歌」有四种可信度完全不同的
+用户要的是「哪些文件其实是同一首歌」，但「同一首歌」有五种可信度完全不同的
 证据：字节同一（可确定）→ 解码内容同源（高可信）→ 标签同名（可能只是同名不同
 版本）→ 文件名相似（可能完全是两首歌）。把它们压成一个分数会让 UI 失去分级
-默认行为（强判默认勾选、弱判默认不选），所以这里保留四档，置信度只在档内比较。
+默认行为（强判默认勾选、弱判默认不选），所以这里保留分档，置信度只在档内比较。
+D0（AcoustID 同一个 recording，跨码率也能命中）是可选的第 5 档，由调用方注入
+指纹结果才启用 —— 它要联网、要外部 fpcalc，不能作为默认路径的一部分。
 
 三条不可协商的硬约束（违反即产生「空 == 空」批量误删）
 -----------------------------------------------------
@@ -78,6 +81,9 @@ SEGMENT_RATIOS = (0.15, 0.50, 0.85)
 
 DEFAULT_THRESHOLD = 0.92
 
+#: D0 档置信度定 1.0：AcoustID 判定「同一录音」是音轨级证据，跨码率/跨格式
+#: 都能命中，比 D1 的字节哈希更强 —— 字节相同只能是同源，而同源未必字节相同。
+D0_CONF = 1.0
 #: 各档置信度（实测同源 1.0000 / 异曲 0.0008，D2 不给 0.99 是因为翻唱/采样同
 #: 一 loop 理论上仍可命中）
 D1_CONF = 0.99
@@ -91,11 +97,12 @@ D3_DURATION_GATE = 3.0
 D4_DURATION_GATE = 1.0
 
 #: 档位标识与强弱序（前者强）
+TIER_D0 = "D0"
 TIER_D1 = "D1"
 TIER_D2 = "D2"
 TIER_D3 = "D3"
 TIER_D4 = "D4"
-TIER_ORDER: tuple[str, ...] = (TIER_D1, TIER_D2, TIER_D3, TIER_D4)
+TIER_ORDER: tuple[str, ...] = (TIER_D0, TIER_D1, TIER_D2, TIER_D3, TIER_D4)
 
 #: DSD 规格折算（DSD 没有 bit_depth/sample_rate 语义，按 1bit × 位率比较）
 DSD_FOLD: dict[str, tuple[int, int]] = {
@@ -140,12 +147,14 @@ __all__ = [
     "HOP",
     "SEGMENT_RATIOS",
     "DEFAULT_THRESHOLD",
+    "D0_CONF",
     "D1_CONF",
     "D2_MAX_CONF",
     "D3_MAX_CONF",
     "D4_MAX_CONF",
     "D3_DURATION_GATE",
     "D4_DURATION_GATE",
+    "TIER_D0",
     "TIER_D1",
     "TIER_D2",
     "TIER_D3",
@@ -162,6 +171,7 @@ __all__ = [
     "DedupOptions",
     "DedupResult",
     "FingerprintCache",
+    "group_d0",
     "DedupEngine",
     "decode_mono",
     "chroma",
@@ -271,8 +281,8 @@ class DedupItem:
     key: str
     track: Track
     members: list[Track] = field(default_factory=list)
-    #: 空串 = 尚未被任何档位判定（内部中间态）。四档判定跑完后必然落在 D1–D4，
-    #: 不会带着空档位进入 UI。
+    #: 空串 = 尚未被任何档位判定（内部中间态）。所有档位判定跑完后必然落在
+    #: D0–D4，不会带着空档位进入 UI。
     tier: str = ""
     confidence: float = 0.0
     evidence: str = ""
@@ -368,12 +378,12 @@ class DedupGroup:
 
     @property
     def is_strong(self) -> bool:
-        """是否强证据组（D1 完全相同 / D2 指纹高相似）。
+        """是否强证据组（D0 同一录音 / D1 完全相同 / D2 指纹高相似）。
 
         UI 用它决定默认勾选策略：强证据组默认勾选待删，弱证据组默认不勾 —— 
         让用户在「几乎肯定」的组上少点几次，在「可能有误」的组上多看一眼。
         """
-        return self.tier in (TIER_D1, TIER_D2)
+        return self.tier in (TIER_D0, TIER_D1, TIER_D2)
 
     @property
     def formats(self) -> set[str]:
@@ -393,6 +403,10 @@ class DedupOptions:
     keep_rule: str = "quality"
     workers: int = 4
     ffmpeg: Optional[str] = None
+    #: D0 档（AcoustID 指纹）：默认关。它每首要多花 1~3 秒调 fpcalc，万级曲库
+    #: 等于几小时，而且依赖用户自备的 fpcalc 与 API key —— 让「快速扫一眼有没有
+    #: 重复」的用户默认等几小时，会直接把这个功能劝退。
+    include_acoustid: bool = False
 
     @classmethod
     def from_settings(cls, settings: Any) -> "DedupOptions":
@@ -419,6 +433,7 @@ class DedupOptions:
             keep_rule=keep_rule,
             workers=max(2, int(get("concurrency", 4) or 4)),
             ffmpeg=find_ffmpeg(),
+            include_acoustid=bool(get("dedup_include_acoustid", False)),
         )
 
 
@@ -451,7 +466,7 @@ class DedupResult:
 
     @property
     def strong_groups(self) -> list[DedupGroup]:
-        """只取强证据组（D1/D2）。UI 的「仅显示高置信」开关用它。"""
+        """只取强证据组（D0/D1/D2）。UI 的「仅显示高置信」开关用它。"""
         return [group for group in self.groups if group.is_strong]
 
 
@@ -996,6 +1011,47 @@ def build_items(tracks: Iterable[Track]) -> list[DedupItem]:
     return items
 
 
+def group_d0(
+    items: Iterable[DedupItem], recording_ids: dict[str, str]
+) -> list[list[DedupItem]]:
+    """按 AcoustID 的 recording id 归组（D0，最强档）。
+
+    ``recording_ids`` 是 ``{item.key: recording_id}``，由调用方用
+    ``net.acoustid`` 查好后注入 —— 本模块不认识网络，也拿不到 fpcalc。
+    这是刻意的依赖注入：``dedup`` 的自律是「外部依赖只有 ffmpeg + numpy」，
+    一旦 import 了 ``net.acoustid``，纯离线的去重单测就全得联网打桩，
+    而且 AcoustID 服务抖动会连带影响 D1/D2 的可用性。
+
+    为什么 recording id 相同就算同一录音：那是 MusicBrainz 的音轨级标识，
+    描述的是「这次录音」而不是「这个文件」。同一母带的 FLAC 与 MP3 字节不同、
+    码率不同、时长甚至差几毫秒，但 recording id 一致 —— 这正是 D1 字节哈希
+    覆盖不到、而用户最想找出来的那类重复（同一个文件存了两种码率）。
+
+    只取长度 >= 2 的桶：单条文件自己一组不是重复。证据文案里带上 recording id，
+    用户质疑「凭什么说这两首一样」时能看到可核查的凭据。
+    """
+    by_recording: dict[str, list[DedupItem]] = {}
+    for item in items:
+        recording_id = recording_ids.get(item.key)
+        if not recording_id:
+            # 没查过（未启用 D0）与查不到（AcoustID 库里没有）走同一条路：
+            # 都不参与分组。它们的区别对用户没有意义，只会增加解释成本。
+            continue
+        by_recording.setdefault(recording_id, []).append(item)
+
+    groups: list[list[DedupItem]] = []
+    for recording_id, members in by_recording.items():
+        if len(members) < 2:
+            continue
+        evidence = f"AcoustID 指纹一致（recording {recording_id}）"
+        for item in members:
+            item.tier = TIER_D0
+            item.confidence = D0_CONF
+            item.evidence = evidence
+        groups.append(members)
+    return groups
+
+
 def group_d1(items: Iterable[DedupItem]) -> list[list[DedupItem]]:
     """D1：按大小分桶，只对同尺寸的候选做首/中/尾抽样哈希。
 
@@ -1257,26 +1313,67 @@ def combine(
     d3_groups: Iterable[list[DedupItem]],
     d4_groups: Iterable[list[DedupItem]],
     options: Optional[DedupOptions] = None,
+    *,
+    d0_groups: Optional[Iterable[list[DedupItem]]] = None,
 ) -> list[DedupGroup]:
-    """按 R1–R6 把四档结果合成最终组，并落定 keep/selected。
+    """按 R1–R6 把五档结果合成最终组，并落定 keep/selected。
 
-    R2 档位去重：D3/D4 严格剔除已进 D1/D2 的节点。
+    ``d0_groups`` 是 keyword-only 且默认空：既有调用方一行都不用改，
+    行为与引入 D0 之前完全一致 —— 这条向后兼容是硬要求，因为查重是
+    v1.8.2 已验收的功能，不能因为新增档位改变旧路径的结论。
+
+    R0 D0 优先：D0 组最先占位，其后各档的重叠成员一律剔除。同一录音既有
+    字节相同副本、又有不同码率另一版时，合成一组比拆成互相矛盾的两组更贴近
+    用户认知（他要找的是「同一首」）。
+
+    R2 档位去重：D3/D4 严格剔除已进 D0/D1/D2 的节点。
     R3 组内混合：D2 成员并入与之重叠的 D1 组，``tier`` 取最强档、``mixed`` 记
     各档人数。**不做**跨 D1 组的合并 —— 两个字节完全相同的组之间由一条 D2 边
     连起来时，合并等于凭空断言"这两组互为重复"，与宁漏不误的立场冲突。
-    R4 默认勾选：D1/D2 非保留项勾选；D3/D4 只展示、不勾选。
+    R4 默认勾选：D0/D1/D2 非保留项勾选；D3/D4 只展示、不勾选。
     R6 组内 key 两两不同：由 ``build_items`` 的节点聚合在构造期保证，末尾断言。
     """
     opts = options or DedupOptions()
     groups: list[list[DedupItem]] = []
     assigned: set[str] = set()
 
-    for members in d1_groups:
+    # D0 最先处理：它是音轨级证据，比字节哈希更强。先占位之后，D1/D2 的
+    # 重叠成员会因为「已分配」被剔除 —— 这正是我们要的：同一个录音既有字节
+    # 相同的副本、又有不同码率的另一版时，它们应该合成一组（D0），而不是
+    # 拆成「D1 一组 + D0 另一组」让用户面对两份互相矛盾的结论。
+    for members in (d0_groups or ()):
         members = list(members)
         if len(members) < 2:
             continue
         groups.append(members)
         assigned.update(item.key for item in members)
+
+    # D1 与 D0 可能重叠（同一录音既有字节相同的副本、又有不同码率的另一版）。
+    # 这里沿用下面 D2 的「新人并入重叠组」模式：把没被 D0 占用的成员并进与它们
+    # 重叠的那个组，而不是另起一组 —— 否则同一首会以 D0/D1 两个组出现，
+    # 用户面对两份互相矛盾的结论。
+    # 无 D0 时 assigned 为空、groups 为空，等价于旧行为（整组直接追加），
+    # 所以这条改动对既有调用方完全透明。
+    for members in d1_groups:
+        members = list(members)
+        if len(members) < 2:
+            continue
+        newcomers = [item for item in members if item.key not in assigned]
+        if not newcomers:
+            continue
+        overlap_keys = {item.key for item in members}
+        target = None
+        best = 0
+        for candidate in groups:
+            count = sum(1 for item in candidate if item.key in overlap_keys)
+            if count > best:
+                target, best = candidate, count
+        if target is not None:
+            target.extend(newcomers)
+            assigned.update(item.key for item in newcomers)
+        elif len(newcomers) >= 2:
+            groups.append(newcomers)
+            assigned.update(item.key for item in newcomers)
 
     for clique in d2_groups:
         clique = list(clique)
@@ -1323,7 +1420,7 @@ def combine(
         keeper = pick_keeper(members, opts.keep_rule)
         for item in members:
             item.keep = item is keeper
-            item.selected = (not item.keep) and item.tier in (TIER_D1, TIER_D2)
+            item.selected = (not item.keep) and item.tier in (TIER_D0, TIER_D1, TIER_D2)
         wasted = sum(item.size for item in members) - (keeper.size if keeper else 0)
         built.append(
             DedupGroup(
@@ -1431,6 +1528,7 @@ def find_dedup_groups(
     progress: Optional[Callable[[str, int, int], None]] = None,
     *,
     options: Optional[DedupOptions] = None,
+    d0_recording_ids: Optional[dict[str, str]] = None,
 ) -> DedupResult:
     """一键去重主流程：构建节点 → D1 → D2 → D3/D4 → R1–R6 组合。
 
@@ -1454,9 +1552,16 @@ def find_dedup_groups(
     missing = {_node_key(track) for track in track_list if _node_key(track) not in keys}
     result.scanned = len(items)
     result.unreadable = len(missing)
+    # D0 分组放在这里而不是「D1 之后」：它是纯字典分桶，没有任何 IO，
+    # 早点算完可以让后面每一条取消分支都能带上它 —— 取消时丢掉已算出的 D0 组
+    # 等于惩罚用户等待（用户点了停止，看到的组却凭空少了一批）。
+    d0_groups: list[list[DedupItem]] = (
+        group_d0(items, d0_recording_ids) if d0_recording_ids else []
+    )
     _emit(progress, PHASE_BUILD, 1, 1)
     if _is_cancelled(cancel):
         result.cancelled = True
+        result.groups = combine(items, [], [], [], [], opts, d0_groups=d0_groups)
         result.elapsed = time.monotonic() - started
         return result
 
@@ -1466,7 +1571,7 @@ def find_dedup_groups(
     _emit(progress, PHASE_HASH, len(items), max(1, len(items)))
     if _is_cancelled(cancel):
         result.cancelled = True
-        result.groups = combine(items, d1_groups, [], [], [], opts)
+        result.groups = combine(items, d1_groups, [], [], [], opts, d0_groups=d0_groups)
         result.elapsed = time.monotonic() - started
         return result
 
@@ -1525,7 +1630,8 @@ def find_dedup_groups(
 
     if _is_cancelled(cancel):
         result.cancelled = True
-        result.groups = combine(items, d1_groups, d2_groups, [], [], opts)
+        result.groups = combine(
+            items, d1_groups, d2_groups, [], [], opts, d0_groups=d0_groups)
         result.elapsed = time.monotonic() - started
         return result
 
@@ -1534,7 +1640,8 @@ def find_dedup_groups(
     d3_groups = group_d3(items, opts)
     _emit(progress, PHASE_META, 1, 2)
     d4_groups = group_d4(items, opts)
-    groups = combine(items, d1_groups, d2_groups, d3_groups, d4_groups, opts)
+    groups = combine(
+        items, d1_groups, d2_groups, d3_groups, d4_groups, opts, d0_groups=d0_groups)
     _emit(progress, PHASE_META, 2, 2)
 
     result.groups = groups
