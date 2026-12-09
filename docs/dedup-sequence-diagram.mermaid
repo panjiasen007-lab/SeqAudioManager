@@ -1,0 +1,82 @@
+sequenceDiagram
+    autonumber
+    actor U as 用户
+    participant MW as MainWindow
+    participant W as DedupScanWorker
+    participant E as core.dedup
+    participant C as FingerprintCache
+    participant FF as ffmpeg(绝对路径)
+    participant D as DedupDialog
+    participant Q as quarantine
+
+    U->>MW: 点击「一键去重」(工具栏/菜单/Ctrl+Shift+U)
+    MW->>MW: 前置检查：tracks 为空？ffmpeg_available()？
+    alt 无曲目
+        MW-->>U: 提示「请先添加音频文件或文件夹」
+    else ffmpeg 缺失
+        MW-->>U: 「内容指纹需要 ffmpeg 解码」＋「仅按标签/文件名判定」
+    end
+
+    MW->>W: DedupScanWorker(tracks, DedupOptions.from_settings(settings))
+    W->>W: start()；MW.progress 显示、brand_bar 置「去重扫描中」
+
+    Note over W,E: 阶段 1/4 · 构建比较节点
+    W->>E: build_items(tracks)
+    E->>E: 按 path.resolve().lower() 聚合（CUE 分轨合并）
+    E-->>W: items[]；phaseChanged("阶段 1/4 · 构建比较节点")
+
+    Note over W,E: 阶段 2/4 · D1 字节抽样哈希
+    W->>E: group_d1(items)
+    E->>E: _quick_digest(path, size)（仅同尺寸桶）
+    E-->>W: D1 组；progressChanged(done,total)
+
+    Note over W,C: 阶段 3/4 · D2 内容指纹
+    loop 每个 item（ThreadPoolExecutor, workers）
+        W->>C: get(item, opts)
+        alt 缓存命中（sha1 含 algo/size/mtime）
+            C-->>W: Fingerprint
+        else 未命中
+            W->>FF: decode_mono × 3 段（-ss/-t/-map 0:a:0/s16le）
+            FF-->>W: PCM(float32) 或 None(H2)
+            W->>E: chroma(pcm) → Fingerprint
+            W->>C: put(item, fp) 写 cache/dedup/<sha1>.json
+        end
+        W->>W: isInterruptionRequested() ? 取消剩余 future
+        W-->>MW: progressChanged + phaseChanged("阶段 3/4 · 372/1000 · 已发现 18 组")
+    end
+    W->>E: cluster_d2(items, opts)（候选对→similarity→贪心完全连通子图）
+    E-->>W: D2 组
+
+    Note over W,E: 阶段 4/4 · D3/D4 + 组合
+    W->>E: group_d3(items) / group_d4(items, include_suspect)
+    W->>E: combine(R1–R6) + pick_keeper(keep_rule)
+    E-->>W: DedupResult(groups, scanned, cancelled, ffmpeg_missing)
+    W-->>MW: finishedAll(result)；MW.progress 复位
+
+    MW->>D: DedupDialog(result, settings, parent=self)
+    D->>D: 左树分组列表（档位色标）+ 右表格（保留单选）
+    U->>D: 切换保留项 / 勾选处理项 / 试听 10s / 定位 / 看频谱
+    D->>D: _refresh_buttons()：validate_selection 非空则禁用「执行清理」
+    U->>D: 选「回收站」→ 执行清理
+    D-->>MW: accept()，携带 groups + mode
+
+    MW->>MW: paths = 去重后的待处理 path（CUE 聚合只算一次）
+    alt mode = 回收站
+        MW->>Q: send_to_recycle_bin(paths)（失败回退隔离区）
+    else mode = 隔离区
+        MW->>Q: QuarantineStore.move_in([(path, verdict, detail)])
+    else mode = 彻底删除
+        MW->>Q: delete_permanently(paths)（需 confirm_check）
+    end
+    Q-->>MW: (成功数, 失败清单)
+    MW->>MW: stale = [t for t in tracks if not t.path.exists()]
+    MW->>MW: model.remove_tracks(stale)
+    MW->>MW: _append_log + 写 CSV 到 log_dir()
+    MW-->>U: 结果汇总「成功 23 / 失败 1 / 释放 6.4 GB」＋「导出清单」「打开隔离区」
+
+    opt 中途点「停止」
+        U->>MW: 停止
+        MW->>W: cancel()（stop() 内接线）
+        W-->>MW: finishedAll(result[已完成分组], cancelled=True)
+        MW->>D: 仍打开对话框，标题标注「扫描未完成」
+    end

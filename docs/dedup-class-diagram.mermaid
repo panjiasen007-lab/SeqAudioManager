@@ -1,0 +1,132 @@
+classDiagram
+    class Fingerprint {
+        +str algo
+        +int seg_seconds
+        +list segments
+        +list valid_frames
+        +to_dict() dict
+        +from_dict(data)$ Fingerprint
+        +is_empty() bool
+    }
+
+    class DedupItem {
+        +str key
+        +Track track
+        +list members
+        +str tier
+        +float confidence
+        +str evidence
+        +Fingerprint fingerprint
+        +bool keep
+        +bool selected
+        +path() Path
+        +size() int
+        +duration() float
+        +fmt() str
+        +is_lossless() bool
+    }
+
+    class DedupGroup {
+        +int gid
+        +str tier
+        +list items
+        +str detail
+        +int wasted_bytes
+        +dict mixed
+        +keep_item() DedupItem
+        +selected_items() list
+        +reclaimable_bytes() int
+        +is_strong() bool
+    }
+
+    class DedupOptions {
+        +int segments
+        +int seg_seconds
+        +float threshold
+        +bool cross_format
+        +bool include_suspect
+        +str keep_rule
+        +int workers
+        +str ffmpeg
+        +from_settings(settings)$ DedupOptions
+    }
+
+    class DedupResult {
+        +list groups
+        +int scanned
+        +int unreadable
+        +bool ffmpeg_missing
+        +bool cancelled
+        +float elapsed
+        +total_wasted() int
+        +reclaimable() int
+    }
+
+    class FingerprintCache {
+        -Path root
+        +get(item, opts) Fingerprint
+        +put(item, fp) void
+        +clear() int
+    }
+
+    class DedupEngine {
+        +find_dedup_groups(tracks, settings, cancel, progress)$ DedupResult
+        +decode_mono(path, ffmpeg, start, seconds)$ ndarray
+        +chroma(pcm)$ ndarray
+        +segment_starts(total, seconds)$ list
+        +segment_similarity(a, b)$ float
+        +similarity(fa, fb)$ float
+        +fingerprint(path, info, opts)$ Fingerprint
+        +base_stem(stem)$ str
+        +keep_index(item, rule)$ tuple
+        +validate_selection(groups)$ list
+        +export_groups_csv(groups, path)$ Path
+    }
+
+    class DedupScanWorker {
+        +Signal phaseChanged
+        +Signal progressChanged
+        +Signal groupFound
+        +Signal finishedAll
+        +Signal failed
+        +run() void
+        +cancel() void
+    }
+
+    class DedupDialog {
+        +list groups
+        +str mode
+        +bool confirmed
+        +exec() int
+        +_on_item_keep(item) void
+        +_on_select_all_strong() void
+        +_refresh_buttons() void
+    }
+
+    class Settings {
+        +int dedup_fingerprint_seconds
+        +int dedup_fingerprint_segments
+        +float dedup_similarity_threshold
+        +bool dedup_cross_format
+        +bool dedup_include_suspect
+        +str dedup_keep_rule
+    }
+
+    class Track {
+        +Path path
+        +TrackInfo info
+        +Tags working
+        +int cue_track
+        +CueSheet cue
+    }
+
+    DedupGroup "1" o-- "2..*" DedupItem : items
+    DedupItem --> Track : track
+    DedupItem --> Fingerprint : fingerprint
+    DedupResult "1" o-- "*" DedupGroup : groups
+    DedupOptions ..> Settings : from_settings
+    DedupEngine ..> FingerprintCache : uses
+    DedupEngine ..> DedupOptions : uses
+    DedupScanWorker ..> DedupEngine : calls
+    DedupDialog ..> DedupGroup : renders
+    DedupScanWorker --> DedupResult : emits
