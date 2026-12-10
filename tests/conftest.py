@@ -83,6 +83,17 @@ def _reset_global_state():
     except Exception:  # noqa: BLE001 - 复位失败不该让用例结果变红
         pass
 
+    # 界面密度同样是全局可变状态：某条用例把它改成 0.88 而忘了复位，
+    # 后面所有几何断言（行高 34、播放条 56、可见行数）都会莫名其妙地失败。
+    # ``test_ui_density.py`` 自己用 ``addCleanup`` 兜住了，但 ``setUpClass``
+    # 里改过密度的用例 ``addCleanup`` 覆盖不到，必须在全局兜一层。
+    try:
+        from seqaudio.ui import density
+
+        density.reset()
+    except Exception:  # noqa: BLE001
+        pass
+
     app = QApplication.instance()
     if app is not None:
         # DeferredDelete 必须显式指定：``sendPostedEvents(None, 0)`` 只处理

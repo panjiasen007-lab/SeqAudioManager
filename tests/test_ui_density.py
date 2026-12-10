@@ -118,38 +118,51 @@ class SetScaleTest(DensityStateTestBase):
 
 
 class PolicyTest(DensityStateTestBase):
-    """``policy()`` 分档矩阵。"""
+    """``policy()`` 分档矩阵 —— 入参是**启动窗口高度**，不是屏幕高度。"""
 
-    def test_1080p_compacts(self) -> None:
-        """1080P（可用高 1040）要压：这是用户投诉的现场。"""
-        self.assertEqual(density.policy(1040, "windows"), COMPACT)
+    def test_default_window_height_compacts(self) -> None:
+        """默认启动高 880（各屏统一封顶后）要压：这是用户投诉的现场。"""
+        self.assertEqual(density.policy(880, "windows"), COMPACT)
 
-    def test_4k_stays(self) -> None:
-        """1440p / 4K（可用高 ≥1200）不压：纵向空间本来富裕。"""
-        self.assertEqual(density.policy(1392, "windows"), 1.0)
-        self.assertEqual(density.policy(2160, "windows"), 1.0)
+    def test_high_window_stays(self) -> None:
+        """窗口本身够高（≥1000）就不压：10 行不压缩也放得下。"""
+        self.assertEqual(density.policy(1000, "windows"), 1.0)
+        self.assertEqual(density.policy(1200, "windows"), 1.0)
+
+    def test_same_window_height_ignores_screen_size(self) -> None:
+        """同样的 880 高，在 1080P 与 4K 上必须得到同一个密度。
+
+        这条守的是一个真实退步：早期按屏幕高分档，1440P（可用高 1392）算出
+        「880 高 + 密度 1.0」，实测只有 7 行，比改动前 10 行还少。纵向预算只
+        跟窗口多高有关，跟屏幕多大无关 —— 所以入参换成窗口高之后，两者必须一致。
+        """
+        for _screen in ("1080P", "1440P", "4K"):
+            with self.subTest(screen=_screen):
+                self.assertEqual(
+                    density.policy(880, "windows"), COMPACT,
+                    f"{_screen} 上 880 高必须压缩，否则行数会掉到 7",
+                )
 
     def test_768p_compacts(self) -> None:
-        """768p 笔记本（可用高 728）同样压。"""
+        """768p 笔记本（启动高 728）同样压。"""
         self.assertEqual(density.policy(728, "windows"), COMPACT)
 
     def test_offscreen_never_compacts(self) -> None:
-        """offscreen 无论屏多大都保持 1.0 —— 自动化几何基线不能变。"""
-        self.assertEqual(density.policy(1080, "offscreen"), 1.0)
-        self.assertEqual(density.policy(2400, "offscreen"), 1.0)
+        """offscreen 无论多高都保持 1.0 —— 自动化几何基线不能变。"""
+        self.assertEqual(density.policy(880, "offscreen"), 1.0)
         self.assertEqual(density.policy(600, "offscreen"), 1.0)
 
     def test_unknown_height_keeps_default(self) -> None:
-        """量不到屏幕（``None``）时保持 1.0：不擅自压缩。"""
+        """量不到高度（``None``）时保持 1.0：不擅自压缩。"""
         self.assertEqual(density.policy(None, "windows"), 1.0)
 
     def test_policy_is_case_insensitive(self) -> None:
         """平台名大小写不敏感（不同 Qt 版本的返回大小写不一致）。"""
-        self.assertEqual(density.policy(1080, "Offscreen"), 1.0)
+        self.assertEqual(density.policy(880, "Offscreen"), 1.0)
 
     def test_policy_does_not_mutate_state(self) -> None:
         """``policy`` 是纯函数：算完不能顺手改全局密度。"""
-        density.policy(1040, "windows")
+        density.policy(880, "windows")
         self.assertEqual(density.current(), 1.0, "policy() 不应有副作用")
 
 

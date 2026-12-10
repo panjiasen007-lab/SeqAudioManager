@@ -115,13 +115,21 @@ def _install_excepthook(app: QApplication) -> None:
 
 
 def _apply_density() -> None:
-    """按主屏可用高设一次界面密度（必须在 ``theme.apply_theme`` 之前调用）。
+    """按**启动窗口高度**设一次界面密度（必须在 ``theme.apply_theme`` 之前调用）。
 
     为什么顺序卡得这么死
     --------------------
     ``theme.QSS`` 是**模块导入期**就 ``build_qss`` 好的，而 QSS 里的纵向 padding
     / min-height 要按密度缩。密度设晚了，首帧拿到的就是 1.0 的旧样式，用户会
     看到一次「先大后小」的跳变。
+
+    为什么喂的是窗口高度而不是屏幕高度
+    ----------------------------------
+    启动高度由 ``initial_window_height`` 统一封顶到 880，大屏（1440P / 4K）也是
+    这个值。纵向预算只跟窗口多高有关，跟屏幕多大无关 —— 同样 880 高在 1080P 和
+    4K 上的可放行数完全一样。早期版本按屏幕高分档，导致 1440P 上出现「880 高 +
+    不压缩」，实测只有 7 行，比改动前的 10 行还退步。这里改成喂窗口高度，
+    与 ``MainWindow`` 实际拿到的尺寸同源，不会再漂移。
 
     为什么只在真机入口调
     --------------------
@@ -132,13 +140,19 @@ def _apply_density() -> None:
     ``1.0``：量不到屏幕就不要擅自压缩界面。
     """
     from .ui import density
+    from .ui.main_window import initial_window_height
 
     screen = QApplication.primaryScreen()
     if screen is None:
         density.reset()
         return
-    available = screen.availableGeometry().height()
-    density.set_scale(density.policy(available, QApplication.platformName()))
+    platform_name = QApplication.platformName()
+    # 与 MainWindow 启动时用的是同一个函数、同一个输入：两边不可能算出不一致的
+    # 高度，密度与窗口尺寸永远配套。
+    target = initial_window_height(
+        screen.availableGeometry().height(), platform_name
+    )
+    density.set_scale(density.policy(target, platform_name))
 
 
 def create_app(argv: list[str] | None = None) -> QApplication:
