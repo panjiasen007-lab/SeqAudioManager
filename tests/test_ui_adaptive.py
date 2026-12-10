@@ -8,7 +8,8 @@
   表格不溢出父容器、visibleRegion == 自身高度、可见行 ≥ 3；
 * 1420×880：不裁切 + 可见行 ≥ 6；
 * 1920×1040：不裁切 + 可见行 ≥ 10，底部 > 190 且 ≤ 360，右侧分栏更宽；
-* 启动高度按屏幕自适应（offscreen 固定 880，1080p 约 1000，768p 不超屏）；
+* 启动高度按屏幕自适应（offscreen 固定 880，1080p 也是 880，768p 不超屏）；
+  1080p 与 offscreen 现在同值，是刻意的：测试基线守的就是真机默认布局。
 * 「已选 N 首」操作条彻底移除（控件与 QSS 均无残留），鉴定/清理入口仍在；
 * 从最大化还原回 1040×720 后布局回到小窗数值，不残留大尺寸。
 """
@@ -127,13 +128,13 @@ class AdaptiveLayoutTest(unittest.TestCase):
     # ------------------------------------------------------------ 初始高度
 
     def test_initial_height_adapts_to_screen(self) -> None:
-        """纯函数口径：1080p 给 1000，768p 不超屏，offscreen 保持 880。"""
-        self.assertEqual(initial_window_height(1040, "windows"), 1000)
+        """纯函数口径：1080p 给 880（不顶满屏），768p 不超屏，offscreen 也 880。"""
+        self.assertEqual(initial_window_height(1040, "windows"), 880)
         self.assertEqual(initial_window_height(728, "windows"), 728)
         self.assertEqual(initial_window_height(1080, "offscreen"), 880)
-        # 边界：低于最小窗口高度时兜底到 720；超过 1000 不无限长
+        # 边界：低于最小窗口高度时兜底到 720；超过 880 不无限长
         self.assertEqual(initial_window_height(600, "windows"), 720)
-        self.assertEqual(initial_window_height(2160, "windows"), 1000)
+        self.assertEqual(initial_window_height(2160, "windows"), 880)
 
     # ------------------------------------------------------------ 尺寸行为
 
@@ -173,7 +174,7 @@ class AdaptiveLayoutTest(unittest.TestCase):
         rows, _visible_h, _table_h = self._assert_not_clipped()
         # 720 高时固定 chrome（工具栏/统计卡/播放条/状态栏/筛选行）已占用大半，
         # 物理预算只够 3~4 行；修复前裁切后同样只有 3 行，现在填满可用高度。
-        # 10 行承诺挪到高度 ≥1000 的窗口上守（见 large 用例）。
+        # 10 行承诺挪到高度 ≥1040 的窗口上守（见 large 用例）。
         self.assertGreaterEqual(rows, 3, f"最小窗下只看得见 {rows} 行")
 
     def test_mid_window_rows_recover(self) -> None:

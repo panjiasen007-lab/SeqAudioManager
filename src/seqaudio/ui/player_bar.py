@@ -38,7 +38,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from . import i18n, theme
+from . import density, i18n, theme
 from .glyphs import IconButton, qcolor
 
 log = logging.getLogger(__name__)
@@ -188,7 +188,9 @@ class PlayerBar(QFrame):
         """
         super().__init__(parent)
         self.setObjectName("playerBar")
-        self.setFixedHeight(BAR_HEIGHT)
+        # 常量保持设计基准（用例断言 ``height() == BAR_HEIGHT``），只在落到
+        # 控件上时过一次密度 —— 密度 1.0 时结果与常量完全相同。
+        self.setFixedHeight(density.px(BAR_HEIGHT))
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
 
         self._state = "IDLE"
@@ -708,7 +710,9 @@ class PlayerBar(QFrame):
         self.volume_widget.setVisible(not self._collapsed)
         self.btn_mode.setVisible(not self._collapsed)
         self.btn_signal.setVisible(not self._collapsed)
-        self.setFixedHeight(BAR_COLLAPSED_HEIGHT if self._collapsed else BAR_HEIGHT)
+        self.setFixedHeight(
+            density.px(BAR_COLLAPSED_HEIGHT if self._collapsed else BAR_HEIGHT)
+        )
         if emit:
             self.collapseToggled.emit(self._collapsed)
 

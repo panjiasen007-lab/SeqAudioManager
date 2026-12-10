@@ -114,6 +114,33 @@ def _install_excepthook(app: QApplication) -> None:
     sys.excepthook = hook
 
 
+def _apply_density() -> None:
+    """按主屏可用高设一次界面密度（必须在 ``theme.apply_theme`` 之前调用）。
+
+    为什么顺序卡得这么死
+    --------------------
+    ``theme.QSS`` 是**模块导入期**就 ``build_qss`` 好的，而 QSS 里的纵向 padding
+    / min-height 要按密度缩。密度设晚了，首帧拿到的就是 1.0 的旧样式，用户会
+    看到一次「先大后小」的跳变。
+
+    为什么只在真机入口调
+    --------------------
+    密度默认 1.0，offscreen 自动化环境不需要也不该改它 —— 既有像素断言全部按
+    1.0 写死。这里是唯一会真正改全局密度的地方。
+
+    ``QApplication.primaryScreen()`` 在无头环境可能返回 ``None``，此时保持
+    ``1.0``：量不到屏幕就不要擅自压缩界面。
+    """
+    from .ui import density
+
+    screen = QApplication.primaryScreen()
+    if screen is None:
+        density.reset()
+        return
+    available = screen.availableGeometry().height()
+    density.set_scale(density.policy(available, QApplication.platformName()))
+
+
 def create_app(argv: list[str] | None = None) -> QApplication:
     # 复用已存在的实例：Qt 同一进程只允许一个 QApplication，
     # 测试与嵌入式调用常常已经建好了实例
@@ -699,6 +726,7 @@ def main(argv: list[str] | None = None) -> int:
     from .ui import i18n
 
     i18n.set_locale(getattr(settings, "language", "zh_CN") or "zh_CN")
+    _apply_density()
     # 免责声明/首个窗口出现前就套用用户选择的字体与主题
     fonts.configure(settings.ui_font, settings.mono_font, settings.font_scale)
     app.setFont(fonts.ui_font(13))

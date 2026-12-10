@@ -33,7 +33,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from . import glass, i18n, theme
+from . import density, glass, i18n, theme
 
 #: 界面不透明度（整窗）范围与默认值，与 ``Settings.ui_opacity`` 一致
 UI_OPACITY_MIN = 10
@@ -252,7 +252,8 @@ class BrandBar(QFrame):
         """
         super().__init__(parent)
         self.setObjectName("brandBar")
-        self.setFixedHeight(56)
+        # 高度走密度缩放：这个值也是 1080P 下纵向预算的一部分（56 → 49）
+        self.setFixedHeight(density.px(56))
 
         layout = QHBoxLayout(self)
         layout.setContentsMargins(16, 8, 16, 8)

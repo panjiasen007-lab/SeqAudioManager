@@ -19,6 +19,8 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
+from . import density
+
 # ---------------------------------------------------------------- 调色板
 
 
@@ -268,6 +270,198 @@ def _status_colors(p: Palette) -> dict[str, tuple[str, str]]:
         "写入中": (p.purple, _rgba(p.purple, 0.16)),
         "待处理": (p.fg_dim, _rgba(p.fg_dim, 0.12)),
     }
+
+
+def _scaled_px(value: str) -> str:
+    """把单个 ``Npx`` 的数值按当前密度换算，``0`` 原样保留。
+
+    ``0`` 必须留下：它是"这条边不存在"的语义（``QScrollBar`` 的
+    ``add-line`` / ``sub-line`` 就是 ``height: 0``），而 ``density.px`` 的
+    下限是 1 —— 换成 1px 会凭空冒出两条小箭头。
+
+    Args:
+        value: 纯数字字符串（不含 ``px``）。
+
+    Returns:
+        带 ``px`` 单位的目标字符串。
+    """
+    number = int(value)
+    if number == 0:
+        return "0px"
+    return f"{density.px(number)}px"
+
+
+def _scaled_all_px(text: str) -> str:
+    """把一段值里出现的所有 ``Npx`` 都按密度缩（``0px`` 保持）。
+
+    Args:
+        text: QSS 属性值片段，如 ``"12px"`` 或 ``"8px 8px"``。
+
+    Returns:
+        缩放后的同结构片段。
+    """
+    return re.sub(r"(\d+)px", lambda m: _scaled_px(m.group(1)), text)
+
+
+def _sub_vertical_single(match: re.Match) -> str:
+    """``padding-top: 7px`` / ``min-height: 21px`` 这类单值属性：整体缩。
+
+    Args:
+        match: 命中 ``属性名: Npx`` 的正则结果。
+
+    Returns:
+        重建后的整条声明（含 ``px`` 单位与分号）。
+    """
+    return f"{match.group(1)}: {_scaled_px(match.group(2))};"
+
+
+def _sub_all_px(match: re.Match) -> str:
+    """``border-radius: 12px`` / ``spacing: 8px``：值里所有 px 一起缩。
+
+    Args:
+        match: 命中 ``属性名: 值;`` 的正则结果。
+
+    Returns:
+        重建后的整条声明。
+    """
+    return f"{match.group(1)}: {_scaled_all_px(match.group(2))};"
+
+
+def _sub_vertical_shorthand(match: re.Match) -> str:
+    """``padding: 7px 24px 7px 14px`` 这类简写：**只缩纵向分量**。
+
+    横向一律不动。用户投诉的是"窗口太高"，而按钮左右 padding 一缩，
+    ``ElidedPushButton`` 按 ``_hpad()`` 算出的可用宽度就对不上实际绘制宽度，
+    长文案会硬裁而不是打省略号。纵向按 CSS 简写的展开规则取：
+    1 个值 = 四边；2 个值 = 上下 / 左右；3~4 个值 = 第 1、3 个是上下。
+
+    Args:
+        match: 命中 ``padding|margin: 值;`` 的正则结果。
+
+    Returns:
+        重建后的整条声明（横向分量原样保留）。
+    """
+    prop = match.group(1)
+    parts = match.group(2).strip().split()
+    if len(parts) == 1:
+        vertical = {0}
+    elif len(parts) == 2:
+        vertical = {0}
+    else:
+        vertical = {0, 2}
+    rebuilt = []
+    for index, token in enumerate(parts):
+        number = re.fullmatch(r"(-?\d+)px", token)
+        if number is None or index not in vertical:
+            rebuilt.append(token)
+            continue
+        value = int(number.group(1))
+        if value <= 0:
+            # 负 margin 是刻意的叠压（如滑块 handle 的 -5px），0 是"没有这条边"
+            rebuilt.append(token)
+            continue
+        rebuilt.append(f"{density.px(value)}px")
+    return f"{prop}: {' '.join(rebuilt)};"
+
+
+#: ``width`` / ``height`` 的独立声明（前面不能是字母或 ``-``，否则会误吃
+#: ``min-width`` / ``max-height`` 这类另一套语义的属性）。
+_WIDTH_DECL = re.compile(r"(?<![\w-])width\s*:\s*(\d+)px")
+_HEIGHT_DECL = re.compile(r"(?<![\w-])height\s*:\s*(\d+)px")
+#: 一条 QSS 声明块（``选择器 { 声明 }`` 里花括号内的部分）。
+_DECL_BLOCK = re.compile(r"\{([^{}]*)\}")
+
+
+def _square_pairs(block: str) -> set[int]:
+    """找出块内「宽高写成同一个数」的值（这些是正方形，宽高必须同步缩）。
+
+    ``QCheckBox::indicator { width: 15px; height: 15px; }`` 如果把高缩成 13 而
+    宽留在 15，复选框会变成一个扁横条 —— 这是缩放纵向尺寸时最容易踩的坑。
+    判据很直白：同一块里 width 与 height 出现了相同的数值。
+
+    Args:
+        block: 单条声明块的正文。
+
+    Returns:
+        需要在 ``width`` 上也做缩放的原始像素值集合。
+    """
+    widths = {int(v) for v in _WIDTH_DECL.findall(block)}
+    heights = {int(v) for v in _HEIGHT_DECL.findall(block)}
+    return widths & heights
+
+
+def _scale_block(block: str) -> str:
+    """按密度压缩**一条**声明块里的纵向像素（横向只在正方形时同步）。
+
+    按块处理而不是全文替换，是因为"要不要缩 width"取决于块内宽高是否相等 ——
+    这个信息在逐条正则里看不到。
+
+    Args:
+        block: 花括号内的声明正文（不含 ``{`` / ``}``）。
+
+    Returns:
+        压缩后的声明正文。
+    """
+    squares = _square_pairs(block)
+    if squares:
+        block = _WIDTH_DECL.sub(
+            lambda m: (
+                f"width: {_scaled_px(m.group(1))}"
+                if int(m.group(1)) in squares
+                else m.group(0)
+            ),
+            block,
+        )
+    block = re.sub(
+        r"(?<![\w-])(min-height|height)\s*:\s*(\d+)px\s*;",
+        _sub_vertical_single,
+        block,
+    )
+    block = re.sub(
+        r"(?<![\w-])(border-radius|spacing)\s*:\s*([^;]+);",
+        _sub_all_px,
+        block,
+    )
+    block = re.sub(
+        r"(?<![\w-])(padding(?:-top|-bottom)?|margin(?:-top|-bottom)?)\s*:\s*([^;]+);",
+        _sub_vertical_shorthand,
+        block,
+    )
+    return block
+
+
+def _scale_density(qss: str) -> str:
+    """按当前界面密度压缩 QSS 里的**纵向**像素值。
+
+    为什么要有这一步
+    ----------------
+    纵向尺寸大半是硬编码的（行高 34、品牌栏 56、播放条 56），光改字号动不了
+    布局 —— 实测字号 0.9 / 1.0 / 1.1 三档，行高恒为 34 px、行数完全一致。
+    QSS 里的 padding / min-height 也是同一批"看不见的纵向预算"，一起缩才能
+    让 880 高的窗口保住曲库 10 行。系数 >= 1.0 时直接返回原文（零改动）。
+
+    刻意不动的三样
+    --------------
+    * ``font-size`` —— 归字体倍率（``fonts.scale_px``）管。两套倍率相乘会让
+      12 px 在 0.88 下掉到 10 px，用户会以为"整个界面被缩小了"，而实际诉求
+      只是窗口别顶满屏幕；
+    * ``width`` / ``min-width`` —— 横向 1420 是合理值（占 1920 的 74%），
+      用户投诉的只有高度。**唯一例外**：同一块内宽高写成同一个数的正方形控件
+      （复选框 / 单选点 / 滑块 handle），宽必须跟着高一起缩，否则会被压扁；
+    * ``border: 1px`` 的描边粗细 —— 缩成 0 会整条边框消失。
+
+    ``height`` 与代码里的 ``setFixedHeight`` 会重叠，两者共存无害：代码钉死的
+    控件以代码为准，QSS 管没被钉死的那部分。
+
+    Args:
+        qss: ``build_qss`` 生成（且已处理过字号）的整份样式表。
+
+    Returns:
+        压缩后的样式表；密度为 1.0 时原样返回。
+    """
+    if density.current() >= 1.0:
+        return qss
+    return _DECL_BLOCK.sub(lambda m: "{" + _scale_block(m.group(1)) + "}", qss)
 
 
 def build_qss(p: Palette) -> str:
@@ -707,12 +901,12 @@ QTabBar::tab:selected {{
     font-weight: 600;
 }}
 """
-    # 字号倍率：QSS 里所有 font-size:Npx 统一缩放，避免逐条改模板
-    return re.sub(
+    qss = re.sub(
         r"font-size:\s*(\d+)px",
         lambda m: f"font-size: {fonts.scale_px(int(m.group(1)))}px",
         qss,
     )
+    return _scale_density(qss)
 
 
 # ---------------------------------------------------------------- 运行时应用

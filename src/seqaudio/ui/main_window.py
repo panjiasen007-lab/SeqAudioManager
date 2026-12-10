@@ -65,7 +65,7 @@ from ..core.task_store import (
     refresh_staleness,
 )
 from ..pipeline.processor import BatchOptions
-from . import fonts, i18n, theme
+from . import density, fonts, i18n, theme
 from .backdrop import BackdropWidget
 from .delegate import TrackDelegate
 from .dialogs import (
@@ -211,17 +211,28 @@ MIN_ACTION_BAR_HEIGHT_OK = 102
 
 
 def initial_window_height(available_height: int, platform_name: str) -> int:
-    """默认启动高度：1080p 屏尽量给到 10 行，小屏不超出可用区域。
+    """默认启动高度：1080p 屏给到「不再顶满屏」的舒适高度。
 
     * ``offscreen``（自动化测试）固定 880，避免影响既有几何基线；
-    * 可用高度 ≥ 900（1080p 等）：``min(1000, avail-40)``，留出任务栏余量；
+    * 可用高度 ≥ 900（1080p 等）：``min(880, avail-160)``，占 1080p 可用区
+      的 85%，不再一打开就近乎全屏；
     * 可用高度 < 900（768p 笔记本等）：``min(880, avail)``，整窗不超出屏幕；
     * 最后 ``max(720, ...)`` 兜底，任何情况下不低于最小窗口高度。
+
+    为什么封顶是 880 而不是 1000
+    ---------------------------
+    原值 1000 在 1080P（可用高 1040）下占 96%，用户投诉「打开太大」。但单纯
+    压高度会毁掉曲库行数（1000 高 10 行 → 880 高只剩 7 行），所以高度下调必须
+    与 ``density`` 的 0.88 几何压缩**同时**生效 —— 两者一起才既"窗口变小"又
+    "行数不掉"。
+
+    offscreen 原本就固定 880，现在与 1080P 真机的默认值完全一致，这是刻意的：
+    测试基线与真机默认对齐，像素断言守的就是用户真实看到的那个布局。
     """
     if platform_name == "offscreen":
         return 880
     if available_height >= 900:
-        return max(720, min(1000, available_height - 40))
+        return max(720, min(880, available_height - 160))
     return max(720, min(880, available_height))
 
 
@@ -2194,7 +2205,7 @@ class MainWindow(QMainWindow):
         self.table.setSelectionMode(QTableView.ExtendedSelection)
         self.table.setWordWrap(False)
         self.table.verticalHeader().setVisible(False)
-        self.table.verticalHeader().setDefaultSectionSize(34)
+        self.table.verticalHeader().setDefaultSectionSize(density.px(34))
         self.table.horizontalHeader().setHighlightSections(False)
         self.table.horizontalHeader().setSectionResizeMode(QHeaderView.Interactive)
         self.table.horizontalHeader().setStretchLastSection(False)
@@ -2277,10 +2288,10 @@ class MainWindow(QMainWindow):
             metrics = self.table.fontMetrics()
             row_h = max(
                 self.table.verticalHeader().defaultSectionSize(),
-                metrics.height() + 14,
+                metrics.height() + density.px(14),
             )
             header_h = max(
-                self.table.horizontalHeader().height(), metrics.height() + 8
+                self.table.horizontalHeader().height(), metrics.height() + density.px(8)
             )
             self._table_desired_height = header_h + row_h * 10
         except Exception:  # noqa: BLE001 - 估算失败退回固定值
@@ -2490,18 +2501,27 @@ class MainWindow(QMainWindow):
     def _apply_adaptive_layout(self) -> None:
         """底部三栏高度随窗口高度自适应，并保证表格永不超出父容器。
 
-        底部取窗口高度约 22%，夹在 110~360 px。下限写 110 而不是更高：底部
+        底部取窗口高度约 22%，夹在 110~360 px（两端都过 ``density.px``）。
+        下限写 110 而不是更高：底部
         三栏自身 ``minimumSizeHint``（歌词面板 140）会把实际高度自然抬到
         ~158，写 110 只是不主动压得更矮，避免与子面板最小高度打架。小窗时
         优先把高度让给表格，最大化时日志/歌词/信号路径能多显示内容。改完
         底部后**立即**按真实可用高度重算表格下限（``_sync_table_min_height``），
         从根上消除「表格 minimumHeight 比父容器还高 → 被裁掉半截」的溢出问题。
         构造期 ``_bottom_area`` 尚未创建，用 getattr 守卫。
+
+        比例本身也乘密度：0.88 下 880 高的底部从 193 降到 170。这 23 px 不是
+        顺手多缩的 —— 它正好是表格从 9 行变 10 行的差额，不缩就交不了差。
         """
         bottom = getattr(self, "_bottom_area", None)
         if bottom is None:
             return
-        target = max(110, min(360, int(self.height() * 0.22)))
+        # 比例本身也乘密度：0.88 下 880 高的底部从 193 降到 170，这 23 px 正是
+        # 表格从 9 行变 10 行的关键差额。上下界同时过 px()，保持"夹取"语义。
+        ratio = 0.22 * density.current()
+        low = density.px(110)
+        high = density.px(360)
+        target = max(low, min(high, int(self.height() * ratio)))
         if bottom.height() != target:
             bottom.setFixedHeight(target)
         # 先把新的底部高度落进布局，再按真实几何约束表格下限

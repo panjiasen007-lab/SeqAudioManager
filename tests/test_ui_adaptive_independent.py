@@ -257,7 +257,7 @@ class AdaptiveLayoutIndependentTest(unittest.TestCase):
         )
 
     def test_initial_window_height_policy_matrix(self) -> None:
-        """启动高度策略矩阵：1080p 争取 1000、768p 不超屏、低于最小高兜底 720。"""
+        """启动高度策略矩阵：1080p 给 880（不顶满屏）、768p 不超屏、低于最小高兜底 720。"""
         policy = module_height_policy()
         self.assertIsNotNone(
             policy,
@@ -267,19 +267,19 @@ class AdaptiveLayoutIndependentTest(unittest.TestCase):
         cases = [
             # (屏幕可用高, 平台) -> 期望启动高
             (1040, "offscreen"),   # 自动化环境固定 880，不受屏幕影响
-            (1040, "windows"),     # 1080p 可用高约 1040 → min(1000, 1000)
-            (900, "windows"),      # 恰好 900 → min(1000, 860)
+            (1040, "windows"),     # 1080p 可用高约 1040 → min(880, 880)
+            (900, "windows"),      # 恰好 900 → min(880, 740)
             (728, "windows"),      # 768p 笔记本：整窗不超屏
             (600, "windows"),      # 低于最小窗高 → 兜底 720
-            (1400, "windows"),     # 大屏封顶 1000
+            (1400, "windows"),     # 大屏封顶 880
         ]
         expected_of = {
             ("offscreen", 1040): 880,
-            ("windows", 1040): 1000,
-            ("windows", 900): 860,
+            ("windows", 1040): 880,
+            ("windows", 900): 740,
             ("windows", 728): 728,
             ("windows", 600): 720,
-            ("windows", 1400): 1000,
+            ("windows", 1400): 880,
         }
         for available_h, platform_name in cases:
             expected = expected_of[(platform_name, available_h)]
