@@ -1077,6 +1077,12 @@ class MainWindow(QMainWindow):
         )
         self.tray_icon.setContextMenu(tray_menu)
         self.tray_icon.activated.connect(self._on_tray_activated)
+        # 建完即显示：用户预期是「托盘图标常驻右下角」。原来只有「关闭到托盘」
+        # 那一刻才 show，而切迷你条 / 回主界面 / 从托盘恢复三处又各自 hide 了
+        # 一次 —— 结果是一回主界面图标就消失，等于没有托盘入口。
+        # 系统托盘不可用时（少数 Linux 桌面 / 无 shell 环境）静默跳过。
+        if QSystemTrayIcon.isSystemTrayAvailable():
+            self.tray_icon.show()
 
     @staticmethod
     def _tray_icon() -> QIcon:
@@ -1097,13 +1103,15 @@ class MainWindow(QMainWindow):
             self.restore_from_tray()
 
     def switch_to_mini_window(self) -> None:
-        """主界面 → 迷你条：记住位置、隐藏主窗口、轮询继续跑。"""
+        """主界面 → 迷你条：记住位置、隐藏主窗口、轮询继续跑。
+
+        托盘图标在这里**不隐藏**：它要常驻右下角。用户从主界面切到迷你条后
+        仍然希望托盘里有这个程序的图标（那是唯一的"回主界面"入口之一）。
+        """
         if getattr(self, "mini_player", None) is None:
             return
         self._main_geometry = self.saveGeometry()
         self.hide()
-        if self.tray_icon is not None:
-            self.tray_icon.hide()
         self.mini_player.show()
         self.mini_player.raise_()
         self.mini_player.update_lyrics()
@@ -1111,7 +1119,11 @@ class MainWindow(QMainWindow):
         log.debug("已切到迷你播放条（轮询保持运行）")
 
     def switch_to_main_window(self) -> None:
-        """迷你条 → 主界面：两边互斥可见，状态/歌词由同一个桥同步。"""
+        """迷你条 → 主界面：两边互斥可见，状态/歌词由同一个桥同步。
+
+        托盘图标**不隐藏**（常驻）：回到主界面正是最容易被误以为"可以把这个
+        图标关掉了"的时刻，而它其实是常驻入口。
+        """
         if getattr(self, "mini_player", None) is None:
             return
         self.mini_player.hide()
@@ -1121,11 +1133,13 @@ class MainWindow(QMainWindow):
         self.show()
         self.raise_()
         self.activateWindow()
-        if self.tray_icon is not None:
-            self.tray_icon.hide()
 
     def restore_from_tray(self) -> None:
-        """托盘「显示主窗口」：先隐藏迷你条，再恢复主窗口。"""
+        """托盘「显示主窗口」：先隐藏迷你条，再恢复主窗口。
+
+        托盘图标**不隐藏**：图标本来就是点它才触发本函数的，收起它等于
+        "点了图标，图标没了"。
+        """
         if getattr(self, "mini_player", None) is not None:
             self.mini_player.hide()
         self.settings.playback_mini_bar = False
@@ -1134,8 +1148,6 @@ class MainWindow(QMainWindow):
         self.show()
         self.raise_()
         self.activateWindow()
-        if self.tray_icon is not None:
-            self.tray_icon.hide()
         self.status_hint.setText(i18n.tr("ui_restored_from_tray"))
 
     def quit_from_tray(self) -> None:
