@@ -96,8 +96,17 @@ ROWS: list[tuple[str, str, str, str, str, str, str, str]] = [
 
     # 搜索 / 筛选
     ("搜索歌名、歌手、专辑或文件名…", "搜尋歌名、歌手、專輯或檔名…", "Search title, artist, album or filename…", "曲名・アーティスト・アルバム・ファイル名を検索…", "곡명, 아티스트, 앨범, 파일명 검색…", "Поиск по названию, исполнителю, альбому или файлу…", "Rechercher un titre, artiste, album ou fichier…", "Titel, Künstler, Album oder Dateiname suchen…"),
-    ("只看无损", "只看無損", "Lossless only", "ロスレスのみ", "무손실만", "Только lossless", "Lossless uniquement", "Nur Lossless"),
-    ("只看问题", "只看問題", "Issues only", "問題のみ", "문제만", "Только проблемы", "Problèmes uniquement", "Nur Probleme"),
+    # 「只看无损 / 只看问题」用**最短**能达意的写法。
+    #
+    # 为什么可以这么短：filter_row 是单行，右侧还有规格与音质两个下拉，法语/俄语的
+    # 完整写法（"Lossless uniquement" / "Только без потерь"）会把搜索框压到 56px，
+    # 用户基本没法输入。复选框本身就在筛选行里，"只看"的语义由位置承担。
+    #
+    # 为什么短文案不会翻错：这两个控件登记在 ``MainWindow._i18n_checks`` 里，
+    # ``apply_language`` 会按 key 显式重设文字，不走「译文反查中文原文」的启发式
+    # —— 那套反查是"先到先得"，短译文与统计卡词条撞字面时会命中原主。
+    ("只看无损", "只看無損", "Lossless", "ロスレス", "무손실", "Без потерь", "Sans perte", "Verlustfrei"),
+    ("只看问题", "只看問題", "Issues", "問題のみ", "문제만", "Проблемы", "Problèmes", "Probleme"),
     ("全部规格", "全部規格", "All specs", "すべての仕様", "전체 사양", "Все параметры", "Toutes les spécifications", "Alle Spezifikationen"),
     ("鉴定", "鑑定", "Analyse", "判定", "검사", "Анализ", "Analyser", "Analysieren"),
     ("清理", "清理", "Clean", "クリーン", "정리", "Очистить", "Nettoyer", "Bereinigen"),
@@ -114,13 +123,14 @@ ROWS: list[tuple[str, str, str, str, str, str, str, str]] = [
     ("歌手", "歌手", "Artist", "アーティスト", "아티스트", "Исполнитель", "Artiste", "Künstler"),
     ("专辑", "專輯", "Album", "アルバム", "앨범", "Альбом", "Album", "Album"),
     ("年份", "年份", "Year", "年", "연도", "Год", "Année", "Jahr"),
-    ("无损", "無損", "Lossless", "ロスレス", "무손실", "Lossless", "Lossless", "Lossless"),
+    ("无损", "無損", "Lossless", "ロスレス", "무손실", "Без потерь", "Sans perte", "Verlustfrei"),
     ("置信度", "置信度", "Confidence", "信頼度", "신뢰도", "Уверенность", "Confiance", "Konfidenz"),
     ("鉴定", "鑑定", "Verdict", "判定", "판정", "Вердикт", "Verdict", "Urteil"),
     ("来源", "來源", "Source", "ソース", "출처", "Источник", "Source", "Quelle"),
     ("文件名", "檔名", "Filename", "ファイル名", "파일명", "Файл", "Fichier", "Dateiname"),
     ("说明", "說明", "Notes", "備考", "비고", "Примечание", "Notes", "Hinweis"),
-    ("有损", "有損", "Lossy", "非可逆", "손실", "Lossy", "Lossy", "Lossy"),
+    ("音质", "音質", "Quality", "音質", "음질", "Качество", "Qualité", "Qualität"),
+    ("有损", "有損", "Lossy", "非可逆", "손실", "С потерями", "Avec perte", "Verlustbehaftet"),
     ("待处理", "待處理", "Pending", "待機", "대기", "В очереди", "En attente", "Ausstehend"),
     ("读取中", "讀取中", "Reading", "読み込み中", "읽는 중", "Чтение", "Lecture", "Wird gelesen"),
     ("已匹配", "已匹配", "Matched", "マッチ済み", "매칭됨", "Сопоставлено", "Correspondance trouvée", "Abgeglichen"),

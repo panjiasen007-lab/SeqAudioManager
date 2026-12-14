@@ -159,6 +159,64 @@ _TRANSLATIONS: dict[str, dict[str, str]] = {
                   "ko": "적용", "ru": "Применить", "fr": "Appliquer", "de": "Anwenden"},
     "msg_reset": {"zh_CN": "重置", "zh_TW": "重設", "en": "Reset", "ja": "リセット",
                   "ko": "재설정", "ru": "Сбросить", "fr": "Réinitialiser", "de": "Zurücksetzen"},
+
+    # ---- 音质档位（列表列 + 悬浮提示 + 筛选下拉）----
+    # DSD64/128/256/512 与 Hi-Res、CD 级是规格名或国际通用缩写，各国用户看到的
+    # 就是这几个字母；强行翻译（如把 Hi-Res 译成 "Высокое разрешение"）反而让
+    # 熟悉音频的人认不出来。所以这几个 8 语言同值。
+    "DSD512": {"zh_CN": "DSD512", "zh_TW": "DSD512", "en": "DSD512", "ja": "DSD512",
+               "ko": "DSD512", "ru": "DSD512", "fr": "DSD512", "de": "DSD512"},
+    "DSD256": {"zh_CN": "DSD256", "zh_TW": "DSD256", "en": "DSD256", "ja": "DSD256",
+               "ko": "DSD256", "ru": "DSD256", "fr": "DSD256", "de": "DSD256"},
+    "DSD128": {"zh_CN": "DSD128", "zh_TW": "DSD128", "en": "DSD128", "ja": "DSD128",
+               "ko": "DSD128", "ru": "DSD128", "fr": "DSD128", "de": "DSD128"},
+    "DSD64": {"zh_CN": "DSD64", "zh_TW": "DSD64", "en": "DSD64", "ja": "DSD64",
+              "ko": "DSD64", "ru": "DSD64", "fr": "DSD64", "de": "DSD64"},
+    "Hi-Res": {"zh_CN": "Hi-Res", "zh_TW": "Hi-Res", "en": "Hi-Res", "ja": "Hi-Res",
+               "ko": "Hi-Res", "ru": "Hi-Res", "fr": "Hi-Res", "de": "Hi-Res"},
+    "CD 级": {"zh_CN": "CD 级", "zh_TW": "CD 級", "en": "CD", "ja": "CD",
+              "ko": "CD", "ru": "CD", "fr": "CD", "de": "CD"},
+    # 以下 3 档必须真翻译：它们是描述性词，不是规格名。
+    # （``无损`` / ``有损`` 两个词条已在 ``ui_text_main.ROWS`` 的「表格列」组里，
+    # 这里不重复登记 —— ``tr_text`` 先查 ``_UI_TEXT``，重复登记只会成为死代码。）
+    "母带级": {"zh_CN": "母带级", "zh_TW": "母帶級", "en": "Master",
+               "ja": "マスター", "ko": "마스터", "ru": "Мастер",
+               "fr": "Master", "de": "Master"},
+    "高码率有损": {"zh_CN": "高码率有损", "zh_TW": "高碼率有損", "en": "High-bitrate lossy",
+                   "ja": "高ビットレート非可逆", "ko": "고비트레이트 손실",
+                   "ru": "Сжатие с потерями, высокий битрейт",
+                   "fr": "Avec perte, haut débit", "de": "Verlustbehaftet, hohe Bitrate"},
+    "未知": {"zh_CN": "未知", "zh_TW": "未知", "en": "Unknown", "ja": "不明",
+             "ko": "알 수 없음", "ru": "Неизвестно", "fr": "Inconnu", "de": "Unbekannt"},
+
+    # ---- 音质筛选下拉（7 项）----
+    # 文案刻意取短：这一行在 1040 最小窗下可用宽度只有 ~624px，还要塞搜索框、
+    # 两个复选框、两个下拉。用户能从 tooltip（「该档及以上」）知道 "+" 的含义，
+    # 折叠态的每个字都是成本。
+    "全部音质": {"zh_CN": "全部音质", "zh_TW": "全部音質", "en": "All quality",
+                 "ja": "すべての音質", "ko": "모든 음질",
+                 "ru": "Любое качество", "fr": "Toutes qualités", "de": "Alle Qualitäten"},
+    "仅 DSD": {"zh_CN": "仅 DSD", "zh_TW": "僅 DSD", "en": "DSD only",
+               "ja": "DSD のみ", "ko": "DSD만", "ru": "Только DSD",
+               "fr": "DSD uniquement", "de": "Nur DSD"},
+    "母带+": {"zh_CN": "母带+", "zh_TW": "母帶+", "en": "Master+",
+              "ja": "マスター+", "ko": "마스터+", "ru": "Мастер+",
+              "fr": "Master+", "de": "Master+"},
+    "Hi-Res+": {"zh_CN": "Hi-Res+", "zh_TW": "Hi-Res+", "en": "Hi-Res+",
+                "ja": "Hi-Res+", "ko": "Hi-Res+", "ru": "Hi-Res+",
+                "fr": "Hi-Res+", "de": "Hi-Res+"},
+    "CD+": {"zh_CN": "CD+", "zh_TW": "CD+", "en": "CD+",
+            "ja": "CD+", "ko": "CD+", "ru": "CD+", "fr": "CD+", "de": "CD+"},
+    "按音质档位筛选列表（该档及以上）": {
+        "zh_CN": "按音质档位筛选列表（该档及以上）",
+        "zh_TW": "依音質等級篩選清單（該級及以上）",
+        "en": "Filter by quality tier (this tier and above)",
+        "ja": "音質ランクで絞り込み（このランク以上）",
+        "ko": "음질 등급으로 필터(해당 등급 이상)",
+        "ru": "Фильтр по классу качества (этот класс и выше)",
+        "fr": "Filtrer par niveau de qualité (ce niveau et au-dessus)",
+        "de": "Nach Qualitätsstufe filtern (diese Stufe und höher)",
+    },
 }
 
 #: 主题名也进入翻译（供主题菜单显示）

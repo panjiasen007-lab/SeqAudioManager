@@ -427,6 +427,8 @@ class MainWindow(QMainWindow):
 
         self._enforce_table_min_height()
         self._apply_adaptive_layout()
+        # 构造期宽度可能还是 0，这里先判一次；showEvent / resizeEvent 会再判。
+        self._fit_filter_row()
 
         status = QStatusBar()
         status.setSizeGripEnabled(False)
@@ -2145,22 +2147,47 @@ class MainWindow(QMainWindow):
         layout.setSpacing(8)
 
         filter_row = QHBoxLayout()
-        filter_row.setSpacing(10)
+        filter_row.setSpacing(8)
+        # 存成属性：``_fit_filter_row`` 要读它的 spacing，且要在 resize 时重算。
+        self._filter_row_layout = filter_row
 
         self.search_edit = SearchInput("搜索歌名、歌手、专辑或文件名…")
         self.search_edit.textChanged.connect(self.proxy.set_text)
+        # 搜索框是这一行**唯一**的弹性控件（stretch=1）。它必须有硬下限，否则
+        # 其它控件的 minimumSizeHint 会把它一路压到 56px —— 连占位提示都显示
+        # 不全，等于搜索功能失效。
+        #
+        # 260（×密度）这个值被 1040 最小窗的算术钉死了：
+        #   行宽 624 = 搜索框 + 2 复选框(fr/de 最长 272) + 2 下拉(84×2) + 间距(32)
+        #   → 搜索框 = 624 - 272 - 168 - 32 = 152px（fr/de 的天然值正是这个数）
+        # 要让搜索框拿到 260，必须从复选框身上省出 108px。省法见
+        # ``_fit_filter_row``：窄窗下把两个复选框降级成「只有勾选框 + tooltip」。
+        self.search_edit.setMinimumWidth(density.px(260))
         filter_row.addWidget(self.search_edit, 1)
 
         self.lossless_check = QCheckBox("只看无损")
         self.lossless_check.toggled.connect(self.proxy.set_lossless_only)
         self.problems_check = QCheckBox("只看问题")
         self.problems_check.toggled.connect(self.proxy.set_problems_only)
+        # 这两个复选框的文字**不能**只靠 localize_tree 的反向映射：
+        # tr_text 的「译文 → 中文原文」表是"先到先得"，一旦某语言的短译文与别的
+        # 词条撞字面（如 "Lossless" 同时是统计卡的「无损音源」），第二次遍历就会
+        # 把复选框翻成错误的词。所以登记 key，在 apply_language 里显式重设。
+        self._i18n_checks: dict[QCheckBox, str] = {
+            self.lossless_check: "只看无损",
+            self.problems_check: "只看问题",
+        }
         filter_row.addWidget(self.lossless_check)
         filter_row.addWidget(self.problems_check)
 
         self.spec_combo = QComboBox()
         self.spec_combo.setFixedHeight(34)
-        self.spec_combo.setMinimumWidth(112)
+        # 宽度策略与下面的 tier_combo 完全一致（理由见那段注释）：两个下拉等宽、
+        # 上限 96，切语言后按当前语言重算 sizeHint（但受上限夹住，见下方算术）。
+        self.spec_combo.setMinimumContentsLength(4)
+        self.spec_combo.setSizeAdjustPolicy(QComboBox.AdjustToContents)
+        self.spec_combo.setMinimumWidth(density.px(82))
+        self.spec_combo.setMaximumWidth(density.px(96))
         self.spec_combo.setToolTip("按采样率 / 位深 / DSD 规格筛选列表")
         for label, key in (
             ("全部规格", "all"),
@@ -2176,6 +2203,53 @@ class MainWindow(QMainWindow):
             self.spec_combo.addItem(label, key)
         self.spec_combo.currentIndexChanged.connect(self._on_spec_filter)
         filter_row.addWidget(self.spec_combo)
+
+        # 音质档位下拉：与规格下拉并列，语义是「该档及以上」（见 TIER_RANK）。
+        #
+        # 宽度三重约束，缺一不可（这一行只有搜索框是弹性的，多占一像素就少
+        # 一像素给搜索框，1040 最小窗下曾把搜索框挤到 56px）：
+        #   * ``AdjustToContents``：按**当前语言**算 sizeHint。不设时 Qt 用**构造
+        #     那一刻**的内容定宽并冻住，切到德语/法语时框内只剩 164px，长项永远
+        #     显示省略号。设了之后切语言会重新算。
+        #   * ``minimumContentsLength(4)``：把 ``minimumSizeHint`` 从「最长项」
+        #     降到「4 个字符」（88px）。这是窄窗能压下去的关键 —— 否则 Qt 认为
+        #     最小就要 296px（法语），搜索框直接被压成一条缝。
+        #   * ``maximumWidth``：封住上限 96。这一条是**最关键的**：``QHBoxLayout``
+        #     把全部负空间都摊给唯一带 stretch 的搜索框（实测：combos 保持
+        #     sizeHint 不动、搜索框一路缩到 88px），所以下拉的 **sizeHint** 才是
+        #     真正的开销，必须用最大宽夹住 —— 否则法语 sizeHint 296px 会直接吞掉
+        #     搜索框。折叠态超长时显示省略号，完整文案在 tooltip 与弹出的列表里
+        #     （弹层宽度不受 maximumWidth 限制）。
+        self.tier_combo = QComboBox()
+        self.tier_combo.setFixedHeight(34)
+        self.tier_combo.setMinimumContentsLength(4)
+        self.tier_combo.setSizeAdjustPolicy(QComboBox.AdjustToContents)
+        self.tier_combo.setMinimumWidth(density.px(82))
+        self.tier_combo.setMaximumWidth(density.px(96))
+        self.tier_combo.setToolTip("按音质档位筛选列表（该档及以上）")
+        for label, key in (
+            ("全部音质", "all"),
+            ("仅 DSD", "dsd"),
+            ("母带+", "master"),
+            ("Hi-Res+", "hires"),
+            ("CD+", "cd"),
+            ("无损", "lossless"),
+            ("有损", "lossy"),
+        ):
+            self.tier_combo.addItem(label, key)
+        self.tier_combo.currentIndexChanged.connect(self._on_tier_filter)
+        filter_row.addWidget(self.tier_combo)
+        # 下拉项也要登记 key，理由同上面的复选框：``localize_tree`` 的
+        # 「译文 → 中文原文」反查表是"先到先得"，而「无损」的英文正是 "Lossless"、
+        # 俄语 "Без потерь"、法语 "Sans perte" —— 与复选框「只看无损」的短译文
+        # 完全撞字面。反查会命中「无损音源」（因为 ``stat_lossless`` 先登记），
+        # 于是切到中文时下拉项变成「无损音源」、切到俄语时显示成英文 "Lossless"。
+        # 登记 key 后由 ``apply_language`` 显式重设，绕开这条启发式。
+        self._i18n_combo_items: dict[QComboBox, tuple[str, ...]] = {
+            self.tier_combo: (
+                "全部音质", "仅 DSD", "母带+", "Hi-Res+", "CD+", "无损", "有损",
+            ),
+        }
         layout.addLayout(filter_row)
 
         # 判定筛选胶囊：带数量，点一下即可切换
@@ -2558,12 +2632,16 @@ class MainWindow(QMainWindow):
         # 子布局可能还没按新尺寸重排，立刻量到的父容器高度是旧值（会残留
         # 高下限 → 仍裁切）。事件循环下一拍几何稳定后再量才是真值。
         self._apply_adaptive_layout()
+        # 行宽变了：复选框该展开还是该收缩成方框，要跟着重新判。
+        self._fit_filter_row()
         timer = getattr(self, "_adaptive_timer", None)
         if timer is None:
             timer = QTimer(self)
             timer.setSingleShot(True)
             timer.setInterval(0)
             timer.timeout.connect(self._apply_adaptive_layout)
+            # 0 延时那一拍几何才稳定，复选框收缩/展开要在这时才能量准。
+            timer.timeout.connect(self._fit_filter_row)
             self._adaptive_timer = timer
         timer.start()
 
@@ -4766,6 +4844,23 @@ class MainWindow(QMainWindow):
             label.setText(i18n.tr(key))
         for key, title_key in self._i18n_stat_keys.items():
             self._stat_cards[key].title_label.setText(i18n.tr(title_key))
+        # 筛选行的两个复选框：显式按 key 重设，盖掉 localize_tree 反向映射可能
+        # 造成的错翻（短译文与别的词条撞字面时，反查会命中原主）。
+        # 用 ``tr_text`` 而不是 ``tr``：词条登记在 ``ui_text_main.ROWS`` 里，
+        # ``tr`` 只查 ``_TRANSLATIONS``，查不到会把 key 原样吐出来。
+        for check, check_key in getattr(self, "_i18n_checks", {}).items():
+            check.setText(i18n.tr_text(check_key))
+        # 上面刚把两个复选框恢复成完整文案，所以要**作废**紧凑态的缓存：
+        # 否则 ``_fit_filter_row`` 看到「上次判过 compact」就直接 return，
+        # 紧凑态会永久丢失（切换语言后中文还行、法语/俄语那行立刻撑破）。
+        self._checks_compact = None
+        self._fit_filter_row()
+        # 音质下拉的 7 个条目同理：``无损`` / ``有损`` 的译文与「只看无损」撞字面，
+        # 靠反向映射会翻成「无损音源」或残留英文。按 key 逐条重设，顺序即索引。
+        for combo, item_keys in getattr(self, "_i18n_combo_items", {}).items():
+            for position, item_key in enumerate(item_keys):
+                if position < combo.count():
+                    combo.setItemText(position, i18n.tr_text(item_key))
 
         # 判定筛选胶囊：只更新文字，数量和当前选择保持不变
         self._update_verdict_chips()
@@ -4884,6 +4979,91 @@ class MainWindow(QMainWindow):
         （``44.1 kHz``），筛选要靠稳定的区段键（``sr44100``），文本会随语言变。
         """
         self.proxy.set_spec_filter(str(self.spec_combo.currentData()))
+
+    def _on_tier_filter(self) -> None:
+        """音质下拉切换：把档位键交给代理模型（语义「该档及以上」）。
+
+        与 ``_on_spec_filter`` 同一个理由取 ``currentData()``：切语言只改显示
+        文本，筛选键不能跟着变。
+        """
+        self.proxy.set_tier_filter(str(self.tier_combo.currentData()))
+
+    def _fit_filter_row(self) -> None:
+        """按当前行宽决定两个复选框显示「完整文案」还是「只留方框 + tooltip」。
+
+        为什么需要它
+        ------------
+        ``filter_row`` 里有五个控件，但只有搜索框带 stretch，所以行宽不足时
+        Qt 会把缺口全压给搜索框；一旦所有控件的硬下限之和超过行宽，Qt 就改为
+        让它们互相压盖（画面文字叠字）。1040 最小窗下可用宽只有 624px：
+
+        * zh/ja: 229 + 84×2 + 32 + 140(复选框) = 569 → 放得下，保留文案；
+        * en   : 229 + 84×2 + 32 + 212 = 641 → 超 17px；
+        * fr/de: 229 + 84×2 + 32 + 272 = 701 → 超 77px。
+
+        fr/de 的完整文案合计 272px，是这一行里唯一还有压缩空间的部分（下拉已
+        用 ``minimumContentsLength`` + ``maximumWidth`` 压到 84）。压缩方式不是
+        改短翻译（那是另一种质量问题），而是空间不够时把文案搬进 tooltip、
+        只留勾选框 —— 空间够时自动恢复。
+
+        判据用**需求量**而不是窗宽阈值：俄语 142px 的「Без потерь」与中文 70px
+        的「只看无损」在同一窗宽下结论不同，写死阈值必然在某语言下判错。
+
+        ⚠️ 需求量必须用 ``_check_full_width``（按字体量出的完整文案宽度），
+        **不能**用 ``check.sizeHint()``：紧凑态下 sizeHint 只有 34px，用它算
+        会让 need 变小 → 判"放得下" → 展开 → need 变大 → 再收缩，在 resize
+        回调里无限抖动（实测每帧都在 setText，界面完全卡住）。
+
+        调用点：``resizeEvent``、``apply_language``（译文长度变了）、构造末尾。
+        幂等 —— 状态没变就不动控件。
+        """
+        row = getattr(self, "_filter_row_layout", None)
+        search = getattr(self, "search_edit", None)
+        if row is None or search is None or search.parentWidget() is None:
+            return
+        available = search.parentWidget().width()
+        if available <= 0:
+            # 构造期还没布局，宽度是 0。此时判"放不下"会误降级，等 resize 再说。
+            return
+        checks = (self.lossless_check, self.problems_check)
+        spacing = row.spacing() * (2 + len(checks))
+        need = search.minimumWidth() + spacing
+        for combo in (self.spec_combo, self.tier_combo):
+            # 用 ``maximumWidth`` 夹过的 sizeHint：最大宽是硬上限，实际宽不会超。
+            need += min(combo.sizeHint().width(), combo.maximumWidth())
+        need += sum(self._check_full_width(c) for c in checks)
+        compact = need > available
+        if getattr(self, "_checks_compact", None) == compact:
+            return
+        self._checks_compact = compact
+        for check in checks:
+            self._apply_check_compact(check, compact)
+
+    def _check_full_width(self, check: QCheckBox) -> int:
+        """复选框显示**完整文案**时需要多宽（与当前是否紧凑无关）。
+
+        直接按字体量文字：``QCheckBox`` 的 sizeHint ≈ 文字 advance + 指示框与
+        内边距（实测 22px，中英法德一致）。用固定 22 而不是反推，是为了在
+        紧凑态（此时 sizeHint 只剩指示框）也能算出完整态的需求。
+        """
+        key = self._i18n_checks.get(check)
+        text = i18n.tr_text(key) if key else check.text().strip()
+        return check.fontMetrics().horizontalAdvance(text) + 22
+
+    def _apply_check_compact(self, check: QCheckBox, compact: bool) -> None:
+        """把单个复选框切到紧凑态（只有方框，文案进 tooltip）或完整态。
+
+        当前文案从 ``_i18n_checks`` 的 key 取而不是读 ``check.text()``：紧凑态
+        下 ``text()`` 是一个空格，直接读会把空格当原文，切回宽窗就恢复不了。
+        """
+        key = self._i18n_checks.get(check)
+        full = i18n.tr_text(key) if key else check.text().strip()
+        if compact:
+            check.setText(" ")
+            check.setToolTip(full)
+        else:
+            check.setText(full)
+            check.setToolTip("")
 
     # ------------------------------------------------------------ 封面导出
 

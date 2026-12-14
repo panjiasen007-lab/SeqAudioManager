@@ -28,6 +28,10 @@ COLUMNS: list[tuple[str, Callable[[Track], Any], int]] = [
         f"{t.path.name} · #{t.cue_track_entry.number}" if t.cue_track_entry else t.path.name
     ), 150),
     ("说明", lambda t: " | ".join(t.notes), 180),
+    # 音质档位必须**追加在末尾**（index 14），不能插在中间：``column_widths``
+    # 与 ``hidden_columns`` 都按列序号持久化，插中间会让老用户已保存的列宽与
+    # 隐藏状态整体错位一列。宽度 74 能放下「高码率有损」5 个字。
+    ("音质", lambda t: t.info.tier, 74),
 ]
 
 #: 默认折叠的次要列：年份 / 时长 / 无损 / 来源 / 说明。
@@ -201,7 +205,7 @@ class TrackTableModel(QAbstractTableModel):
             # 状态 / 无损类型 / 鉴定结论 / 来源 / 说明是界面枚举，不是用户数据
             if index.column() == 10:
                 return i18n.tr_verdict(text)
-            if index.column() in (0, 8, 11, 13):
+            if index.column() in (0, 8, 11, 13, 14):
                 return i18n.tr_text(text)
             return text
 
@@ -237,7 +241,7 @@ class TrackTableModel(QAbstractTableModel):
             font.setBold(bool(track.working.title))
             return font
 
-        if role == Qt.TextAlignmentRole and index.column() in (5, 6, 7, 8, 9):
+        if role == Qt.TextAlignmentRole and index.column() in (5, 6, 7, 8, 9, 14):
             return int(Qt.AlignCenter)
 
         return None
@@ -257,6 +261,7 @@ class TrackTableModel(QAbstractTableModel):
                 value=f"{track.info.fmt} / {track.info.spec_text} / "
                 f"{track.info.bitrate_text} / {i18n.tr_text(track.info.kind_text)}",
             ),
+            i18n.tr_format("音质：{value}", value=i18n.tr_text(track.info.tier_text)),
         ]
         if track.cue:
             lines.append(
@@ -389,7 +394,7 @@ class TrackFilterProxy(QSortFilterProxyModel):
     """按文本与「只看无损 / 只看失败」筛选。"""
 
     def __init__(self, parent=None):
-        """初始化五路筛选条件：文本、只看无损、只看问题、鉴定分组、规格。
+        """初始化六路筛选条件：文本、只看无损、只看问题、鉴定分组、规格、音质。
 
         ``setSortRole(Qt.DisplayRole)`` 必须设：默认排序角色是 ``EditRole``，而本模型
         只实现 ``DisplayRole``，不设会导致点表头排序时全部当成空值、顺序错乱。
@@ -400,6 +405,7 @@ class TrackFilterProxy(QSortFilterProxyModel):
         self._problems_only = False
         self._verdict_group = "all"
         self._spec_filter = "all"
+        self._tier_filter = "all"
         self.setSortRole(Qt.DisplayRole)
 
     def set_verdict_group(self, group: str) -> None:
@@ -420,6 +426,21 @@ class TrackFilterProxy(QSortFilterProxyModel):
         self._spec_filter = key or "all"
         self.invalidateFilter()
 
+    def set_tier_filter(self, key: str) -> None:
+        """按音质档位筛选（全部 / 仅 DSD / 母带级及以上 / … / 仅有损）。
+
+        语义是「**该档及以上**」，用 ``TIER_RANK`` 比较而不是枚举顺序 —— 枚举
+        顺序会随插入新档位而漂移，显式权重才是稳定的。
+
+        ``未知``（rank 0）在**所有**档位（含「仅有损」）下都被排除：它是「还没
+        探测出参数」的行（连 ``fmt`` 都空），不是低质量结果。用户选「母带级及
+        以上」时不想看到它，选「仅有损」时同样不想 —— 那一档是为了找出该替换
+        的低质量文件，把未探测行混进来会误导。前五档用「低于门槛即排除」天然
+        满足这条，「仅有损」是唯一的反向集合，所以必须逐档显式匹配。
+        """
+        self._tier_filter = key or "all"
+        self.invalidateFilter()
+
     def set_lossless_only(self, enabled: bool) -> None:
         """开关「只看无损」。
 
@@ -435,18 +456,19 @@ class TrackFilterProxy(QSortFilterProxyModel):
         self.invalidateFilter()
 
     def filterAcceptsRow(self, source_row: int, source_parent: QModelIndex) -> bool:
-        """六道筛选叠加，全部通过才显示该行。
+        """七道筛选叠加，全部通过才显示该行。
 
         顺序按「判断成本从低到高」排列，短路掉大多数行：
 
         1. 无损开关 —— 读一个 bool。
-        2. 规格筛选 —— 采样率/位深比对。DSD 的判定要兼容三种来源：显式 ``dsd_rate``、
+        2. 音质档位 —— 一次纯算术（不读文件、不解码）+ 一次整数比较。
+        3. 规格筛选 —— 采样率/位深比对。DSD 的判定要兼容三种来源：显式 ``dsd_rate``、
            格式名 DSF/DFF、以及「1bit + 采样率 ≥352.8k」这种只体现在参数上的 DSD。
            位深筛选一律先排除 DSD —— DSD 的 1bit 不是 PCM 位深，混进「16bit」筛选
            会让用户以为 DSD 转成了 16bit。
-        3. 鉴定分组 —— ``suspect_any`` 是「可疑 + 假无损」的合并快捷项。
-        4. 只看问题 —— 状态三选一，或鉴定结论可疑。
-        5. 文本 —— 拼文件名/歌名/歌手/专辑/格式做子串匹配，**放最后**：要拼接五个
+        4. 鉴定分组 —— ``suspect_any`` 是「可疑 + 假无损」的合并快捷项。
+        5. 只看问题 —— 状态三选一，或鉴定结论可疑。
+        6. 文本 —— 拼文件名/歌名/歌手/专辑/格式做子串匹配，**放最后**：要拼接五个
            字符串并转小写，是这里最贵的一步。
         """
         model = self.sourceModel()
@@ -457,6 +479,34 @@ class TrackFilterProxy(QSortFilterProxyModel):
             return False
         if self._lossless_only and not track.info.lossless:
             return False
+        if self._tier_filter != "all":
+            # 成本最低的一道：只算一次档位（纯算术，不解码），再与门槛比较。
+            # 放在规格筛选之前是刻意的 —— 它比规格筛选的多种分支更短。
+            from ..core.quality import TIER_RANK
+
+            rank = TIER_RANK.get(track.info.tier, 0)
+            key = self._tier_filter
+            if key == "dsd":
+                if rank < TIER_RANK["DSD64"]:
+                    return False
+            elif key in ("master", "hires", "cd", "lossless"):
+                floor = {
+                    "master": TIER_RANK["母带级"],
+                    "hires": TIER_RANK["Hi-Res"],
+                    "cd": TIER_RANK["CD 级"],
+                    "lossless": TIER_RANK["无损"],
+                }[key]
+                if rank < floor:
+                    return False
+            elif key == "lossy":
+                # 严格限定在「有损两档」，**不能**写成 ``rank < 有损门槛``：
+                # 「未知」的 rank 是 0，任何「低于某门槛」的写法都会把它一起
+                # 纳进来。但「未知」是**还没探测出参数**（连 fmt 都空），不是
+                # 有损 —— 用户选「仅有损」是想找出该替换的低质量文件，把未探测
+                # 行混进来会误导。而且其它「及以上」筛选天然会把空行排除，只有
+                # 反向比较会漏掉，逻辑上也不对称。
+                if rank not in (TIER_RANK["高码率有损"], TIER_RANK["有损"]):
+                    return False
         if self._spec_filter != "all":
             info = track.info
             sr = info.sample_rate or 0

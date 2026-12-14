@@ -155,6 +155,32 @@ class AudioInfo:
         """格式种类的展示文本（含 DSD/PCM 的区分）。"""
         return "无损" if self.lossless else "有损"
 
+    @property
+    def tier(self) -> str:
+        """音质档位（11 档之一，值与 ``QualityTier`` 的 value 相同）。
+
+        只在软件内展示与筛选，**不影响**任何写盘行为。
+
+        为什么在里面才 import
+        ---------------------
+        ``quality`` 需要读 ``AudioInfo`` 的字段，但用的是鸭子类型、不 import
+        本模块的类。放在函数里 import 是为了让「model → quality」这条边只在
+        真正被调用时才建立，避免与将来可能出现的反向引用成环，也省掉不关心
+        音质的路径（写标签、重命名）的一次模块加载。
+        """
+        from .quality import classify
+
+        return classify(self).value
+
+    @property
+    def tier_text(self) -> str:
+        """音质档位的展示文本。
+
+        目前与 ``tier`` 同值；留成独立入口是为了将来能加副标题（如把
+        ``CD 级`` 展开成 ``CD 级 · 16bit/44.1kHz``）而不动调用方。
+        """
+        return self.tier
+
 
 # ---------------------------------------------------------------- 标签集合
 
