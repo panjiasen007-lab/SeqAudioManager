@@ -19,37 +19,136 @@
 
 from __future__ import annotations
 
+import datetime
 import os
 import shutil
 import subprocess
 import sys
 import tempfile
+import traceback
 from pathlib import Path
 from typing import Optional
 
-from PySide6.QtCore import QThread, Qt, Signal
-from PySide6.QtGui import QIcon, QPixmap
-from PySide6.QtWidgets import (
-    QApplication,
-    QCheckBox,
-    QFileDialog,
-    QHBoxLayout,
-    QLabel,
-    QLineEdit,
-    QMessageBox,
-    QProgressBar,
-    QPushButton,
-    QStackedWidget,
-    QTextBrowser,
-    QVBoxLayout,
-    QWidget,
-)
+#: 安装程序启动期异常日志（固定落在 %TEMP%，安装尚未完成时不依赖任何目标目录）
+_SETUP_ERROR_LOG = "seqaudio_setup_error.log"
+
+
+def _show_setup_native_error(title: str, message: str) -> None:
+    """用 user32.MessageBoxW 弹原生错误框：不依赖 Qt（Qt 插件失败时也可用）。"""
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+
+        ctypes.windll.user32.MessageBoxW(0, message, title, 0x10)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _report_setup_failure(exc: BaseException) -> Optional[Path]:
+    """纯标准库记录安装程序异常并弹原生错误框，返回实际日志路径。
+
+    发布版 Setup.exe 是 ``--windowed``：``QApplication(sys.argv)`` 或 PYZ 导入
+    早期失败时 stderr 无人承接，用户看到的就是「双击没反应」。此函数不 import
+    Qt / PySide6，采用追加写保留历次失败。
+    """
+    timestamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    version = globals().get("VERSION", "unknown")
+    text = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
+    body = (
+        f"时间: {timestamp}\n"
+        f"程序: {sys.executable}\n"
+        f"安装程序版本: {version}\n"
+        f"命令行: {' '.join(str(a) for a in sys.argv)}\n"
+        f"异常摘要: {type(exc).__name__}: {exc}\n\n"
+        f"{text}"
+    )
+    path: Optional[Path] = None
+    try:
+        path = Path(tempfile.gettempdir()) / _SETUP_ERROR_LOG
+        with path.open("a", encoding="utf-8") as handle:
+            handle.write(body + "\n" + "-" * 72 + "\n")
+    except Exception:  # noqa: BLE001
+        path = None
+    try:
+        _show_setup_native_error(
+            "音序管家安装程序启动失败",
+            f"安装程序启动失败：{type(exc).__name__}: {exc}\n\n详细信息已写入日志：\n{path}",
+        )
+    except Exception:  # noqa: BLE001
+        pass
+    if sys.stderr is not None:
+        try:
+            print(body, file=sys.stderr, flush=True)
+        except Exception:  # noqa: BLE001
+            pass
+    return path
+
+
+def _preflight_qt_platform() -> None:
+    """纯标准库校验 Qt 平台插件，把 Qt 的 C++ ``qFatal`` 变成可捕获异常。
+
+    发布版 Setup.exe 是 ``--windowed``，Qt 找不到平台插件时会直接静默退出
+    （实测 ``QT_QPA_PLATFORM=does_not_exist`` → ``EXIT=127``，stdout/stderr 均
+    0 B），Python ``try/except`` 接不到。先查插件文件，缺失时抛运行时错误交给
+    :func:`main` 落盘 + 弹原生错误框。
+    """
+    if sys.platform != "win32":
+        return
+    platform = os.environ.get("QT_QPA_PLATFORM", "").strip()
+    # Qt 支持 ``offscreen:fontsmoothing=0`` 这类带冒号参数的写法，插件名只取第一段
+    wanted = f"q{platform.split(':', 1)[0]}.dll" if platform else "qwindows.dll"
+    dirs: list[Path] = []
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        dirs.append(Path(meipass) / "PySide6" / "plugins" / "platforms")
+        dirs.append(Path(meipass) / "plugins" / "platforms")
+    exe_dir = Path(sys.executable).resolve().parent
+    dirs.append(exe_dir / "PySide6" / "plugins" / "platforms")
+    # PyInstaller 6.x onedir：应用代码与 PySide6 插件在 <exe_dir>/_internal 下
+    dirs.append(exe_dir / "_internal" / "PySide6" / "plugins" / "platforms")
+    try:
+        import PySide6
+
+        dirs.append(Path(PySide6.__file__).resolve().parent / "plugins" / "platforms")
+    except Exception:  # noqa: BLE001
+        pass
+    for directory in dirs:
+        if (directory / wanted).is_file():
+            return
+    searched = ", ".join(str(directory) for directory in dirs)
+    hint = f"QT_QPA_PLATFORM={platform!r}" if platform else "默认 Windows 平台"
+    raise RuntimeError(f"Qt 平台插件不可用：{hint}，找不到 {wanted}（已查：{searched}）")
+
 
 try:  # 构建时由 build.py 生成
     from _meta import APP_NAME, PAYLOAD, VERSION
 except Exception:  # noqa: BLE001 - 便于直接把本文件当脚本调试
     APP_NAME, VERSION = "音序管家", "1.0.0"
     PAYLOAD = "payload.7z"
+
+# 导入期兜底：Qt/PySide6 自身导入失败时 main() 还没定义，必须在这里先落盘 + 弹框
+try:
+    from PySide6.QtCore import QThread, Qt, Signal
+    from PySide6.QtGui import QIcon, QPixmap
+    from PySide6.QtWidgets import (
+        QApplication,
+        QCheckBox,
+        QFileDialog,
+        QHBoxLayout,
+        QLabel,
+        QLineEdit,
+        QMessageBox,
+        QProgressBar,
+        QPushButton,
+        QStackedWidget,
+        QTextBrowser,
+        QVBoxLayout,
+        QWidget,
+    )
+except BaseException as exc:  # noqa: BLE001
+    _report_setup_failure(exc)
+    raise
 
 EXE_NAME = f"{APP_NAME}.exe"
 UNINSTALL_KEY = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\SeqAudioManager"
@@ -975,6 +1074,22 @@ def silent_install(
 
 
 def main() -> int:
+    """安装程序入口；正常返回码原样透传，仅未捕获异常走纯标准库兜底。
+
+    不把 ``silent_install()`` 的正常返回值（0/2/3 等约定退出码）当成失败：
+    那些是显式业务结果，不该写 ``seqaudio_setup_error.log`` 或弹错误框。
+    """
+    try:
+        return _run_main()
+    except KeyboardInterrupt:
+        raise
+    except BaseException as exc:  # noqa: BLE001 - --windowed 下不能静默消失
+        _report_setup_failure(exc)
+        return 1
+
+
+def _run_main() -> int:
+    """实际安装流程（异常兜底见 :func:`main`）。"""
     if "--silent" in sys.argv:
         index = sys.argv.index("--silent")
         target = Path(sys.argv[index + 1]) if index + 1 < len(sys.argv) else default_install_dir()
@@ -984,6 +1099,7 @@ def main() -> int:
             force_dir="--force-dir" in sys.argv,
         )
 
+    _preflight_qt_platform()
     app = QApplication(sys.argv)
     app.setStyle("Fusion")
     app.setStyleSheet(QSS)

@@ -13,14 +13,14 @@
 </p>
 
 <p align="center">
-  <img alt="version" src="https://img.shields.io/badge/version-1.10.0-4d7cfe">
+  <img alt="version" src="https://img.shields.io/badge/version-1.10.1-4d7cfe">
   <img alt="license" src="https://img.shields.io/badge/license-GPL--3.0-34d399">
   <img alt="platform" src="https://img.shields.io/badge/platform-Windows%20%7C%20HarmonyOS-185fa5">
   <img alt="python" src="https://img.shields.io/badge/python-3.10%2B-3776ab">
 </p>
 
 <p align="center">
-  Windows 版（根目录）与 HarmonyOS PC 版（<a href="harmony/README.md">harmony/</a>）同仓维护，版本号统一为 v1.10.0。
+  Windows 版（根目录）与 HarmonyOS PC 版（<a href="harmony/README.md">harmony/</a>）同仓维护，版本号统一为 v1.10.1。
 </p>
 
 ---
@@ -46,6 +46,30 @@ Windows 本地音乐管理与播放工具：批量处理元数据，也把「听
 **外观与分发** —— 11 套主题、8 种界面语言；提供 Windows 安装包与免安装绿色版。
 
 > 授权：**GNU General Public License v3.0**。随包 20 款界面/数据字体均为 SIL OFL 1.1，可自由分发。
+
+### V1.10.1 更新摘要
+
+**修掉「打开没反应」的可诊断缺陷 + 托盘态二次双击唤起 + 启动失败可见化。**
+
+**先说排查结论**：v1.10.0 的便携版与安装包**没有打包回归，也不是不支持 Win10**。两版 7z 均 363 条目 / 299 文件，除应用 exe 与 `base_library.zip` 外全部 DLL / 字体 / 资源逐字节相同；内嵌 PYZ 802 → 803 只多 `seqaudio.core.quality`；146 个进包二进制的 PE 系统要求均为 6.0（Vista 起点），未新增任何 Win10 以上 API 门槛。
+
+**真正导致「双击没反应」无反馈的机制与修复**
+
+- **启动期异常被 `--windowed` 吞掉**：发布版不带控制台，导入期异常与 Qt 平台插件失败（`qFatal`）都发生在 `setup_logging()` 与 `_install_excepthook()` 之前，实测 `QT_QPA_PLATFORM=does_not_exist` → `EXIT=127`、stdout 0 B、stderr 仅一条 INFO、Setup.exe 完全零输出。现改为：
+  - 在 `app.py` / `installer.py` 的最外层加**纯标准库**异常兜底（零 Qt 依赖），把异常全文、exe 路径、版本号、命令行、完整 traceback 追加写到 `<程序目录>/data/logs/startup_error.log`（只读时退回 `%TEMP%/seqaudio_startup_error.log`；安装程序写 `%TEMP%/seqaudio_setup_error.log`），并用 `ctypes.windll.user32.MessageBoxW` 弹原生错误框，文案带日志完整路径。
+  - 创建 `QApplication` 前做**平台插件预检**：Qt 找不到平台插件时在 C++ 层 `qFatal`，Python `try/except` 接不到，只能先按 `q<platform>.dll` 是否存在判定并抛可捕获异常。候选路径覆盖 PyInstaller onedir / onefile 的 `_MEIPASS` 与开发期目录。
+  - 与既有 `_install_excepthook` 协调：钩子安装前的异常走兜底，安装后的异常只走 GUI 钩子，**不重复弹窗/写两份日志**；`silent_install()` 的 0/2/3 返回码原样透传。
+- **托盘态二次双击「没反应」**：单实例锁 `127.0.0.1:43157` 拿不到时原先只弹提示框后退出，不通知已有实例；用户关闭窗口收缩到托盘、托盘图标又被折叠/隐藏时，再双击快捷方式就没有任何可见反馈。现改为发 `WAKE` 请求唤醒已有实例从托盘恢复窗口（`show()` + `raise_()` + `activateWindow()`，播放不中断）；跨线程通过 `QMetaObject.invokeMethod(..., QueuedConnection)` 切回 Qt 主线程操作 QWidget，WAKE 超时才退回提示框。
+
+**顺带修复**
+
+- `core/quality.py` 四处 `except (TypeError, ValueError)` 补上 `OverflowError`，`float('inf')` 等极端参数不再抛异常。
+
+**新增测试与验证**
+
+- 新增 `tests/test_startup_diagnostics.py`、`tests/test_ui_single_instance.py`，`tests/test_quality_tier.py` 补 `OverflowSafetyTest`。
+- 独立验证覆盖：冻结版 `_MEIPASS` 路径无误判、钩子前后协调、只读目录回退、并发 WAKE 24/24 全部在主线程、托盘恢复不重建播放器、`silent_install()` 返回码透传、极端浮点输入。
+- 测试规模 **1 311 用例 / 1 301 通过 / 10 跳过 / 0 失败**；冻结版自检 version 1.10.1、ffmpeg 7.1（83.6 MB）、37 种格式、`sacd_extract` 就位、23 个输出设备；安装包内嵌 7z 与发布包逐字节相等；受控复现证实失败时落盘 `startup_error.log` 并弹原生错误框。
 
 ### V1.10.0 更新摘要
 

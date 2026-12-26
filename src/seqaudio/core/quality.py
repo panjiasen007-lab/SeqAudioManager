@@ -247,7 +247,9 @@ def _native_dsd_multiple(rate: int | None) -> int | None:
         return None
     try:
         rate_i = int(rate)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
+        # float('inf') / float('-inf') 转 int 时抛 OverflowError：非标准采样率，
+        # 与 None / 非法字符串同样按「查不到」处理，绝不把整张表的绘制打断。
         return None
     return _DSD_NATIVE_MULTIPLE.get(rate_i)
 
@@ -291,7 +293,7 @@ def _is_dsd(info) -> tuple[bool, int | None]:
                 # （非标准档），在 ffmpeg 口径下才是 DSD64 —— 歧义无法消解，
                 # 所以仍然只认原生表的精确命中，其余交给 DSD64 兜底。
                 return True, _native_dsd_multiple(rate)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             return False, None
     return False, None
 
@@ -333,8 +335,9 @@ def classify(info) -> QualityTier:
     if bits is not None and rate is not None:
         try:
             bits_i, rate_i = int(bits), int(rate)
-        except (TypeError, ValueError):
-            # 类型坏掉（字符串 "24"? 能转；"abc" 不能）就当这两条判据都不存在，
+        except (TypeError, ValueError, OverflowError):
+            # 类型坏掉（字符串 "24"? 能转；"abc" 不能；inf 转 int 抛 OverflowError）
+            # 就当这两条判据都不存在，
             # 落到下面的无损/有损兜底 —— 宁可按低档显示，也不要抛异常把整张表
             # 的绘制打断（``data()`` 里虽然有 try，但筛选路径没有）。
             bits_i = None
@@ -370,7 +373,7 @@ def classify(info) -> QualityTier:
 
     try:
         bitrate_i = int(bitrate)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return QualityTier.LOSSY
     if bitrate_i >= _HI_BITRATE:
         return QualityTier.HIRES_LOSSY

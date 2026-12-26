@@ -511,5 +511,53 @@ class FilterRowLayoutTest(unittest.TestCase):
                 )
 
 
+class OverflowSafetyTest(unittest.TestCase):
+    """``float('inf')`` / ``float('-inf')`` 不得让 ``classify`` 抛 OverflowError。
+
+    四处 ``int(...)`` 转换的 ``except`` 必须包含 ``OverflowError``：真实探针链路
+    虽不可达，但外部数据或模糊测试传入无穷大时，整张表的绘制/筛选不能崩。
+    """
+
+    def test_infinite_bits_and_rate(self) -> None:
+        """位深、采样率为 ±inf：不抛异常，归入「未知」或安全兜底「有损」。"""
+        for bits, rate in (
+            (float("inf"), float("inf")),
+            (float("-inf"), 44_100),
+            (24, float("inf")),
+            (float("inf"), 192_000),
+        ):
+            with self.subTest(bits=bits, rate=rate):
+                self.assertIn(
+                    classify(info(bit_depth=bits, sample_rate=rate)),
+                    (QualityTier.UNKNOWN, QualityTier.LOSSY),
+                )
+
+    def test_infinite_dsd_params(self) -> None:
+        """DSD 判据路径上的 ±inf：不抛异常，按 DSD64 兜底或安全兜底。"""
+        self.assertIs(
+            classify(info(fmt="DSF", sample_rate=float("inf"))),
+            QualityTier.DSD64,
+        )
+        self.assertIn(
+            classify(info(bit_depth=1, sample_rate=float("inf"))),
+            (QualityTier.UNKNOWN, QualityTier.LOSSY),
+        )
+        self.assertIn(
+            classify(info(bit_depth=float("-inf"), sample_rate=float("inf"))),
+            (QualityTier.UNKNOWN, QualityTier.LOSSY),
+        )
+
+    def test_infinite_bitrate(self) -> None:
+        """码率为 ±inf：不抛异常，安全落到 LOSSY 兜底。"""
+        self.assertIs(
+            classify(info(fmt="MP3", bitrate=float("inf"))),
+            QualityTier.LOSSY,
+        )
+        self.assertIs(
+            classify(info(fmt="MP3", bitrate=float("-inf"))),
+            QualityTier.LOSSY,
+        )
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

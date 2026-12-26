@@ -5,13 +5,102 @@ from __future__ import annotations
 import logging
 import os
 import sys
+import tempfile
 import traceback
+from datetime import datetime
 from pathlib import Path
 
 #: 关闭 ASIO 的命令行开关（与 ``run.py`` 保持同一份语义）
 _ASIO_OFF_FLAGS = ("--no-asio", "--no_asio")
 #: ``SEQAUDIO_NO_ASIO`` 认这些值
 _ASIO_OFF_TEXT = ("1", "true", "yes", "on")
+#: 启动期异常日志文件名（写进 ``data/logs/``）
+_STARTUP_ERROR_LOG = "startup_error.log"
+#: 无法写进程序目录时的兜底日志文件名（写进 ``%TEMP%``）
+_STARTUP_ERROR_FALLBACK_LOG = "seqaudio_startup_error.log"
+#: GUI 异常钩子是否已安装；安装后由它统一弹窗+写日志，启动兜底不重复处理
+_GUI_EXCEPTHOOK_INSTALLED = False
+
+
+def _startup_log_path() -> Path:
+    """只用标准库算出启动错误日志路径（绝不 import Qt 或业务模块）。
+
+    优先 ``<程序目录>/data/logs/startup_error.log``（绿色版与安装版的数据目录
+    约定）；该目录不存在就尝试创建，不可写则退回
+    ``%TEMP%/seqaudio_startup_error.log``。兜底路径自身也失败时返回 TEMP 下的
+    名义路径，由调用方吞掉 IO 异常。
+    """
+    base = (
+        Path(sys.executable).resolve().parent
+        if getattr(sys, "frozen", False)
+        else Path(__file__).resolve().parents[2]
+    )
+    primary_dir = base / "data" / "logs"
+    try:
+        primary_dir.mkdir(parents=True, exist_ok=True)
+        probe = primary_dir / f".startup_probe_{os.getpid()}"
+        probe.write_text("ok", encoding="utf-8")
+        probe.unlink()
+        return primary_dir / _STARTUP_ERROR_LOG
+    except BaseException:  # noqa: BLE001 - 只读/被占用/沙箱 SystemExit 时一律退回 TEMP，绝不盖掉原始异常
+        pass
+    return Path(tempfile.gettempdir()) / _STARTUP_ERROR_FALLBACK_LOG
+
+
+def _show_native_error(title: str, message: str) -> None:
+    """用 user32.MessageBoxW 弹原生错误框：不依赖 Qt（Qt 插件失败时也可用）。
+
+    ``MB_ICONERROR = 0x10``。非 Windows 平台或弹窗本身失败时静默跳过，
+    日志已经落盘，不能因为弹窗异常把真正的错误盖掉。
+    """
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+
+        ctypes.windll.user32.MessageBoxW(0, message, title, 0x10)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _report_startup_failure(exc: BaseException, *, title: str = "音序管家启动失败") -> Path | None:
+    """记录启动期异常全文并弹原生错误框；返回实际写入的日志路径。
+
+    只用标准库：本函数在 Qt 导入失败、QApplication 创建失败等最坏情况下运行，
+    任何 Qt 依赖都可能让错误再次消失（``--windowed`` 下 stderr 无控制台）。
+    采用追加写，保留历次失败记录，便于用户把完整日志发回来。
+    """
+    timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    version = getattr(sys.modules.get("seqaudio"), "__version__", "unknown")
+    text = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
+    body = (
+        f"时间: {timestamp}\n"
+        f"程序: {sys.executable}\n"
+        f"版本: {version}\n"
+        f"命令行: {' '.join(str(a) for a in sys.argv)}\n"
+        f"异常摘要: {type(exc).__name__}: {exc}\n\n"
+        f"{text}"
+    )
+    path: Path | None = None
+    try:
+        path = _startup_log_path()
+        with path.open("a", encoding="utf-8") as handle:
+            handle.write(body + "\n" + "-" * 72 + "\n")
+    except BaseException:  # noqa: BLE001 - 写日志失败也不能盖掉原始启动异常
+        path = None
+    try:
+        _show_native_error(
+            title,
+            f"启动失败：{type(exc).__name__}: {exc}\n\n详细信息已写入日志：\n{path}",
+        )
+    except Exception:  # noqa: BLE001
+        pass
+    if sys.stderr is not None:
+        try:
+            print(body, file=sys.stderr, flush=True)
+        except Exception:  # noqa: BLE001
+            pass
+    return path
 
 
 def _asio_disabled(argv) -> bool:
@@ -61,17 +150,23 @@ def _bootstrap_asio(argv=None) -> bool:
 #: 模块导入即生效（必须早于下面所有 `from .` 语句，见 ``_bootstrap_asio``）
 _bootstrap_asio()
 
-from PySide6.QtCore import Qt
-from PySide6.QtGui import QIcon
-from PySide6.QtWidgets import QApplication, QMessageBox
+# 导入期兜底：PyInstaller --windowed 下 import 失败没有任何 stderr 承接，
+# 必须在 Qt/业务模块 import 之前就备好纯标准库的落盘 + 原生弹窗路径。
+try:
+    from PySide6.QtCore import QMetaObject, QObject, Qt, Signal, Slot
+    from PySide6.QtGui import QIcon
+    from PySide6.QtWidgets import QApplication, QMessageBox
 
-from . import APP_NAME, __version__
-from .core.config import Settings
-from .core.logging_setup import setup_logging
-from .ui import fonts, theme
-from .ui.disclaimer import DisclaimerDialog
-from .ui.main_window import MainWindow
-from .ui.theme import QSS
+    from . import APP_NAME, __version__
+    from .core.config import Settings
+    from .core.logging_setup import setup_logging
+    from .ui import fonts, theme
+    from .ui.disclaimer import DisclaimerDialog
+    from .ui.main_window import MainWindow
+    from .ui.theme import QSS
+except BaseException as exc:  # noqa: BLE001 - 启动期任何导入失败都要可见
+    _report_startup_failure(exc)
+    raise
 
 log = logging.getLogger(__name__)
 
@@ -112,6 +207,8 @@ def _install_excepthook(app: QApplication) -> None:
             pass
 
     sys.excepthook = hook
+    global _GUI_EXCEPTHOOK_INSTALLED
+    _GUI_EXCEPTHOOK_INSTALLED = True
 
 
 def _apply_density() -> None:
@@ -155,6 +252,58 @@ def _apply_density() -> None:
     density.set_scale(density.policy(target, platform_name))
 
 
+def _platform_plugin_dirs() -> list[Path]:
+    """候选 Qt 平台插件目录（开发期、PyInstaller onefile/onedir 全覆盖）。"""
+    dirs: list[Path] = []
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        dirs.append(Path(meipass) / "PySide6" / "plugins" / "platforms")
+        dirs.append(Path(meipass) / "plugins" / "platforms")
+    try:
+        import PySide6
+
+        dirs.append(Path(PySide6.__file__).resolve().parent / "plugins" / "platforms")
+    except Exception:  # noqa: BLE001
+        pass
+    exe_dir = Path(sys.executable).resolve().parent
+    dirs.append(exe_dir / "PySide6" / "plugins" / "platforms")
+    # PyInstaller 6.x onedir：应用代码与 PySide6 插件在 <exe_dir>/_internal 下
+    dirs.append(exe_dir / "_internal" / "PySide6" / "plugins" / "platforms")
+    return dirs
+
+
+def _preflight_qt_platform() -> None:
+    """在 QApplication 之前用纯标准库校验平台插件，把 qFatal 变成可捕获异常。
+
+    Qt 在找不到平台插件时会以 C++ ``qFatal`` 直接弹原生 fatal 框并挂死或静默
+    退出（实测 ``QT_QPA_PLATFORM=does_not_exist`` 下 Python 进程挂住、冻结版
+    ``EXIT=127``），Python 的 ``try/except`` 根本接不到。这里先按文件名确认插件
+    DLL 存在，缺失时抛普通 ``RuntimeError``，交给 ``main()`` 的启动兜底落盘 +
+    弹原生错误框，让用户能看到真实原因。
+    """
+    platform = os.environ.get("QT_QPA_PLATFORM", "").strip()
+    dirs = _platform_plugin_dirs()
+    if sys.platform == "win32":
+        suffix = ".dll"
+        prefix = "q"
+        default_name = "qwindows.dll"
+    else:
+        suffix = ".so"
+        prefix = "libq"
+        default_name = "libqxcb.so"
+    # Qt 支持 ``offscreen:fontsmoothing=0`` 这类带冒号参数的写法，插件名只取第一段
+    wanted = f"{prefix}{platform.split(':', 1)[0]}{suffix}" if platform else default_name
+    # 非 Windows 且未指定平台时不做硬性校验（无 X11 的服务器由调用方设 offscreen）
+    if not platform and sys.platform != "win32":
+        return
+    for directory in dirs:
+        if (directory / wanted).is_file():
+            return
+    searched = ", ".join(str(directory) for directory in dirs)
+    hint = f"QT_QPA_PLATFORM={platform!r}" if platform else "默认 Windows 平台"
+    raise RuntimeError(f"Qt 平台插件不可用：{hint}，找不到 {wanted}（已查：{searched}）")
+
+
 def create_app(argv: list[str] | None = None) -> QApplication:
     # 复用已存在的实例：Qt 同一进程只允许一个 QApplication，
     # 测试与嵌入式调用常常已经建好了实例
@@ -167,6 +316,8 @@ def create_app(argv: list[str] | None = None) -> QApplication:
     ``setStyle("Fusion")`` 不能省：Windows 原生样式用自己的绘制逻辑，
     会把 QSS 的圆角、配色、内边距全部覆盖掉，界面立刻退回系统默认长相。
     """
+    if QApplication.instance() is None:
+        _preflight_qt_platform()
     app = QApplication.instance() or QApplication(argv if argv is not None else sys.argv)
     app.setApplicationName(APP_NAME)
     app.setApplicationVersion(__version__)
@@ -595,6 +746,85 @@ def _uninstall_flow(silent: bool = False, keep_data: bool = True) -> int:
 #: 这正是用户反馈"播另一首原来的还在播"的另一半来源（引擎侧防重叠已修，
 #: 这里把"两个程序实例"这条路也堵死）。
 _SINGLE_INSTANCE_PORT = 43157
+#: 唤醒请求令牌：第二个实例连上锁端口后发这个 token，要求已有实例恢复主窗口
+_WAKE_TOKEN = b"WAKE"
+#: 唤醒请求超时（秒）
+_WAKE_TIMEOUT = 1.5
+
+
+class _WakeRelay(QObject):
+    """主线程 QObject：把后台监听线程收到的 WAKE 安全投递到 Qt 主线程。
+
+    禁止在子线程里直接调 ``restore_from_tray()``（QWidget 不是线程安全的）。
+    ``QMetaObject.invokeMethod(..., QueuedConnection)`` 会把 ``_emit_woken``
+    排到本对象所属线程（创建它的主线程）的事件队列，信号再在主线程发出。
+    """
+
+    woken = Signal()
+
+    def request(self) -> None:
+        """任意线程可调用：排队投递一次唤醒信号。"""
+        QMetaObject.invokeMethod(
+            self, "_emit_woken", Qt.ConnectionType.QueuedConnection
+        )
+
+    @Slot()
+    def _emit_woken(self) -> None:
+        """在主线程发出唤醒信号（由 ``request`` 排队触发）。"""
+        self.woken.emit()
+
+
+def _wake_existing_instance(timeout: float = _WAKE_TIMEOUT) -> bool:
+    """向已持有单实例锁的进程发送 ``WAKE``；成功返回 ``True``。"""
+    import socket as _socket
+
+    try:
+        with _socket.create_connection(
+            ("127.0.0.1", _SINGLE_INSTANCE_PORT), timeout=timeout
+        ) as conn:
+            conn.settimeout(timeout)
+            conn.sendall(_WAKE_TOKEN)
+            return True
+    except OSError:
+        return False
+
+
+def _start_single_instance_listener(sock, wake_callback) -> None:
+    """起守护线程监听 ``WAKE``，收到后通过 ``wake_callback`` 切回主线程唤起窗口。
+
+    ``sock`` 关闭时 ``accept()`` 抛 ``OSError``，线程自然结束，不需要额外停止标志。
+    """
+    import threading
+
+    def _loop() -> None:
+        while True:
+            try:
+                conn, _addr = sock.accept()
+            except OSError:
+                return
+            try:
+                conn.settimeout(_WAKE_TIMEOUT)
+                try:
+                    data = conn.recv(64)
+                except OSError:
+                    data = b""
+                if data.strip().upper() == _WAKE_TOKEN:
+                    wake_callback()
+                    try:
+                        conn.sendall(b"OK")
+                    except OSError:
+                        pass
+            finally:
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+
+    thread = threading.Thread(
+        target=_loop, name="seqaudio-single-instance-wake", daemon=True
+    )
+    thread.start()
+
 
 #: 允许使用无头自检路由的环境变量开关。
 #:
@@ -671,11 +901,29 @@ def _acquire_single_instance():
 
 
 def main(argv: list[str] | None = None) -> int:
-    """进程入口：分发无头路由或启动 GUI。
+    """进程入口：分发无头路由或启动 GUI，并对启动期异常做纯标准库兜底。
 
-    无头路由（自检 / 冒烟）**先过闸**：冻结环境未声明
-    :data:`_UNSAFE_ROUTES_ENV` 时直接拒绝，详见 :func:`_headless_allowed`。
+    ``--windowed`` 下导入失败 / Qt 平台插件失败不会有任何 stderr 承接，用户
+    看到的就是「双击没反应」。最外层兜底只处理两类异常：
+
+    1. ``_install_excepthook`` 安装**之前**的失败：写 ``startup_error.log`` +
+       原生 ``MessageBoxW``，返回 1；
+    2. GUI 异常钩子安装之后的失败：直接 ``raise``，交给已装好的 Qt 钩子统一
+       写正常日志并弹一次说明框，避免重复弹窗与重复写日志。
     """
+    try:
+        return _run_main(argv)
+    except KeyboardInterrupt:
+        raise
+    except BaseException as exc:  # noqa: BLE001 - 启动兜底必须接住一切
+        if _GUI_EXCEPTHOOK_INSTALLED:
+            raise
+        _report_startup_failure(exc)
+        return 1
+
+
+def _run_main(argv: list[str] | None = None) -> int:
+    """实际启动流程（异常兜底见 :func:`main`）。"""
     args = list(argv if argv is not None else sys.argv)
 
     if any(flag in args for flag in _HEADLESS_ROUTES) and not _headless_allowed():
@@ -719,12 +967,14 @@ def main(argv: list[str] | None = None) -> int:
     log.info("启动 %s v%s", APP_NAME, __version__)
 
     # 单实例（PRD FR-SYS-005 简版）：拿到锁才继续；无头参数（selftest/smoke）
-    # 在前面已 return，不受锁影响。弹窗要在 QApplication 之后，所以先建 app。
+    # 在前面已 return，不受锁影响。拿不到锁时先发 WAKE 唤起已有实例（常见于
+    # 主窗口收缩到托盘、托盘图标又被折叠的场景），失败才退回提示框。
     _instance_lock = _acquire_single_instance()
     if _instance_lock is None:
+        if _wake_existing_instance():
+            log.info("已唤醒已有实例，本实例退出")
+            return 0
         app = create_app(argv)
-        from PySide6.QtWidgets import QMessageBox
-
         QMessageBox.information(
             None,
             APP_NAME,
@@ -762,4 +1012,9 @@ def main(argv: list[str] | None = None) -> int:
     from PySide6.QtCore import QTimer
 
     QTimer.singleShot(0, window.resume_unfinished_task)
+    # 已有实例监听 WAKE：子线程只做 accept/recv，经主线程 _WakeRelay 调用
+    # restore_from_tray()，保证 show()/raise_()/activateWindow() 都在主线程执行。
+    relay = _WakeRelay()
+    relay.woken.connect(window.restore_from_tray)
+    _start_single_instance_listener(_instance_lock, relay.request)
     return app.exec()
